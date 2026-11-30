@@ -753,12 +753,6 @@ class SdsaAttentionImpl(AttentionImpl):
         # converted to FP8); nvfp4_kv adds the packed layout and the conversion.
         self.fp8_kv = is_quantized_kv_cache(kv_cache_dtype)
         self.nvfp4_kv = kv_cache_dtype == "nvfp4"
-        if self.nvfp4_kv and self.dcp_world_size > 1:
-            # The NVFP4 conversion paths do not write the partials and the LSE
-            # that the cross-rank merge below reads.
-            raise NotImplementedError(
-                "SDSA with NVFP4 K/V does not support decode context parallelism"
-            )
         if self.nvfp4_kv and not has_nvfp4_kv_conversion():
             raise NotImplementedError(
                 "SDSA with NVFP4 K/V needs FlashInfer's conversion by key position "
@@ -939,8 +933,8 @@ class SdsaAttentionImpl(AttentionImpl):
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
         # The ranks pick the same keys, in whole-context positions, but each
-        # holds only the ones dealt to it. The slot kernel reads this rank's
-        # own block table, so it is given this rank's own positions.
+        # holds only the ones dealt to it. The slot and NVFP4 conversion kernels
+        # read this rank's own block table, so they take its own positions.
         picked = self.topk_indices_buffer
         if sharded:
             picked = dcp_own_selection(
@@ -1050,7 +1044,8 @@ class SdsaAttentionImpl(AttentionImpl):
             launches of launch_rows requests (0: one launch)."""
             keys, values = converted.chunk(2, dim=-1)
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
-            out = output[tokens].view_as(q)
+            out = dest[tokens].view_as(q)
+            lse = None if core_lse is None else core_lse[tokens].view(len(lengths), -1)
             step = launch_rows or len(lengths)
             for first in range(0, len(lengths), step):
                 part = slice(first, first + step)
@@ -1068,6 +1063,8 @@ class SdsaAttentionImpl(AttentionImpl):
                     uses_shared_paged_kv_idx=False,
                     multi_ctas_kv_counter_buffer=counters,
                     sparse_top_k=top_k,
+                    lse=None if lse is None else lse[part],
+                    return_lse=lse is not None,
                 )
 
         # Each decode token is `split` core requests. The token core splits a
@@ -1112,7 +1109,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     compact_nvfp4_kv_cache(
                         (key_cache, value_cache),
                         block_scales,
-                        self.topk_indices_buffer[tokens],
+                        picked[tokens],
                         indexer.token_requests[tokens],
                         group_ids[first:end],
                         indexer.block_table,
@@ -1144,7 +1141,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     gather_nvfp4_kv_cache_by_position(
                         (key_cache, value_cache),
                         block_scales,
-                        self.topk_indices_buffer[tokens],
+                        picked[tokens],
                         indexer.token_requests[tokens],
                         indexer.block_table,
                         out=converted,
