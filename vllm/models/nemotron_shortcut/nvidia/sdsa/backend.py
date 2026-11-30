@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
@@ -10,6 +11,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
+from vllm.distributed.parallel_state import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
@@ -23,6 +25,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _fused,
     _sample_capacity,
     _sample_offsets,
+    indexer_page_factor,
     union_columns,
     union_group,
 )
@@ -44,6 +47,12 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.ops.dcp import (
+    cp_lse_ag_out_rs,
+    dcp_a2a_lse_reduce,
+    dcp_local_count,
+    dcp_own_selection,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -53,6 +62,15 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
+
+_LOG2E = math.log2(math.e)
+
+# Does this core already return its LSE in base 2? The combine takes one flag.
+_CORE_LSE_IS_BASE2 = {
+    "token": True,  # trtllm-gen: lse = log2e * m + log2(d)
+    "fa4": False,  # FA4 multiplies its base-2 value by ln 2 on the way out
+    "union": False,  # FA4 over a group's union of keys
+}
 
 SDSA_CORE_HEAD_SIZE = 256
 
@@ -115,6 +133,72 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         )
 
 
+def indexer_pages(
+    table: torch.Tensor, world: int, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """The indexer's pages inside the core's blocks: c becomes c*W .. c*W+W-1.
+
+    The indexer is whole on every rank while the core is shared out, so a
+    block id locates W times as many indexer pages as core pages.
+    """
+    if world == 1:
+        return table
+    offsets = torch.arange(world, device=table.device, dtype=table.dtype)
+    if out is None:
+        return (table[:, :, None] * world + offsets).flatten(1)
+    pages = out.unflatten(1, (table.shape[1], world))
+    torch.mul(table[:, :, None].expand_as(pages), world, out=pages)
+    pages.add_(offsets)
+    return out
+
+
+def indexer_slots(
+    table: torch.Tensor,
+    common: CommonAttentionMetadata,
+    world: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Where each live token's indexer key goes, by its whole-context position.
+
+    Every rank writes every token, so this cannot come from the core's slot
+    mapping, which holds -1 for a key another rank owns. int64 throughout, as
+    the NVFP4 writer takes and so the page product cannot overflow.
+
+    `num_actual_tokens` counts the padding too. Only the rows a query covers
+    get a place; the rest keep -1 and are not written.
+    """
+    if world == 1:
+        # Nothing is shared out, so the engine's own mapping is already right,
+        # and it marks the rows a dummy step must not write.
+        return common.slot_mapping
+    starts = common.query_start_loc
+    covered = int(common.query_start_loc_cpu[-1])
+    if out is None:
+        out = torch.empty(
+            common.num_actual_tokens, dtype=torch.int64, device=starts.device
+        )
+    slots = out.fill_(-1)
+    if not covered:
+        return slots
+    lens = starts[1:] - starts[:-1]
+    request = torch.arange(common.num_reqs, device=starts.device).repeat_interleave(
+        lens, output_size=covered
+    )
+    positions = common.positions
+    if positions is None:
+        # Microbatch splitting drops them, so read them off the lengths.
+        within = torch.arange(covered, device=starts.device) - starts[request]
+        positions = common.seq_lens[request] - lens[request] + within
+    positions = positions[:covered].to(torch.int64)
+    page = table[request, positions // PAGE].to(torch.int64)
+    # Block 0 is the reserved null block. A row with no block of its own
+    # points there, and it must never be written.
+    place = torch.where(page > 0, page * PAGE + positions % PAGE, -1)
+    slots[:covered] = place
+    return slots
+
+
 @dataclass
 class SdsaIndexerMetadata(SdsaPagesMetadata):
     """Decode requests come first, `decode_rows` tokens each (1 + k with k
@@ -135,6 +219,14 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     fused_ends: torch.Tensor
     sample_offsets: torch.Tensor
     prefill: SdsaPrefillPlan | None
+    kv_interleave: int
+    # Set when this rank scores only its own keys and the ranks merge.
+    shard_indexer: bool
+    dcp_rank: int
+    dcp_world_size: int
+    # The indexer's own addressing. `block_table` stays the core's.
+    indexer_table: torch.Tensor
+    indexer_slots: torch.Tensor
 
 
 class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
@@ -143,22 +235,65 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
 
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self._init_reorder_batch_threshold(
+            1, supports_spec_as_decode=True, supports_dcp_with_varlen=True
+        )
         assert self.reorder_batch_threshold is not None
         config, device = self.vllm_config, self.device
+        # Only the attention impl gets this from its base; a builder asks.
+        try:
+            self.dcp_world_size = get_dcp_group().world_size
+            self.dcp_rank = get_dcp_group().rank_in_group
+        except AssertionError:  # not initialised, as in a test
+            self.dcp_world_size, self.dcp_rank = 1, 0
+        # The SDSA layers of a model share one config; their indexer caches,
+        # this builder's layers, hold it.
+        context = config.compilation_config.static_forward_context
+        self.sdsa_config = context[self.layer_names[0]].sdsa_config
+        # Indexer pages per core page: W while the indexer is whole on every
+        # rank, 1 once it is divided and the core's own pages locate it.
+        self.page_factor = indexer_page_factor(
+            self.sdsa_config, config.parallel_config
+        )
+        # Divided, the ranks score different keys and merge their selections.
+        self.shard_indexer = self.page_factor == 1 and self.dcp_world_size > 1
         # Decode requests, or their tokens when flattened.
         rows = config.scheduler_config.max_num_seqs * self.reorder_batch_threshold
         self.token_requests = torch.zeros(rows, dtype=torch.int32, device=device)
         self.decode_slots = torch.arange(rows, dtype=torch.int64, device=device)
         self.dense_lens, self.fused_lens = torch.zeros(2, rows).to(self.token_requests)
         self.fused_ends = torch.zeros(rows, 128).to(self.token_requests)
+        self._indexer_table: torch.Tensor | None = None
+        self._indexer_slots: torch.Tensor | None = None
+        self._decode_indexer_table: torch.Tensor | None = None
+        self._decode_core_table: torch.Tensor | None = None
+        self._indexer_table_width = block_table_width
+        if self.page_factor > 1:
+            columns = block_table_width * self.page_factor
+            # Flat storage keeps narrower tables contiguous without copying.
+            self._indexer_table = torch.empty(
+                config.scheduler_config.max_num_seqs * columns,
+                dtype=torch.int32,
+                device=device,
+            )
+            self._decode_indexer_table = torch.empty(
+                rows * columns, dtype=torch.int32, device=device
+            )
+            self._indexer_slots = torch.empty(
+                config.scheduler_config.max_num_batched_tokens,
+                dtype=torch.int64,
+                device=device,
+            )
+        if self.shard_indexer and self.reorder_batch_threshold > 1:
+            # Uniform multi-row DCP verification is flattened as well, so its
+            # gathered tables can be consumed inside a FULL graph.
+            self._decode_core_table = torch.empty(
+                rows * block_table_width, dtype=torch.int32, device=device
+            )
+            self._decode_indexer_table = self._decode_core_table
         capacity = _sample_capacity(config.model_config.max_model_len)
         self.sample_offsets = _sample_offsets(capacity, device)
         self.heads = config.model_config.get_num_attention_heads(config.parallel_config)
-        # The SDSA layers of a model share one config; their indexer caches,
-        # this builder's layers, hold it.
-        context = config.compilation_config.static_forward_context
-        self.sdsa_config = context[self.layer_names[0]].sdsa_config
         # The JIT warm-up builds the union core's kernels at startup. The
         # config can pick the union core if it picks it for a small step.
         small_step_core = self.sdsa_config.prefill(
@@ -189,24 +324,90 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # vLLM's indexer builder (DeepseekV32IndexerMetadataBuilder) uses this
         # split too. It puts the decode requests first in the batch.
         assert self.reorder_batch_threshold is not None
-        num_decodes, num_prefills, num_tokens, _ = split_decodes_and_prefills(
+        num_decodes, num_prefills, _, _ = split_decodes_and_prefills(
             common, decode_threshold=self.reorder_batch_threshold
         )
         query_lens = torch.diff(common.query_start_loc_cpu)
         rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
+        # Read here, not when a layer is built: the engine settles it while it
+        # sizes the caches, and the builder runs after that.
+        interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        # Built over the whole batch and before the flattening below, so the
+        # two decode tables stay row for row.
+        page_out = slot_out = None
+        if self._indexer_table is not None:
+            requests, columns = common.block_table_tensor.shape
+            if (
+                requests > self.vllm_config.scheduler_config.max_num_seqs
+                or columns > self._indexer_table_width
+            ):
+                raise ValueError("SDSA indexer block table exceeds builder capacity")
+            assert self._indexer_slots is not None
+            if common.num_actual_tokens > len(self._indexer_slots):
+                raise ValueError("SDSA indexer tokens exceed builder capacity")
+            columns *= self.page_factor
+            page_out = self._indexer_table[: requests * columns].view(requests, columns)
+            slot_out = self._indexer_slots[: common.num_actual_tokens]
+        whole_indexer = indexer_pages(
+            common.block_table_tensor, self.page_factor, out=page_out
+        )
+        write_slots = indexer_slots(
+            whole_indexer, common, self.page_factor, out=slot_out
+        )
         table = common.block_table_tensor[:num_decodes]
-        if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
+        decode_indexer = whole_indexer[:num_decodes]
+        unequal_rows = bool(
+            ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any()
+        )
+        if unequal_rows or (self.shard_indexer and rows > 1):
             # Decodes of unequal lengths: each token a one-row decode of its own
-            # length, as vLLM's indexer builder flattens them.
+            # length, as vLLM's indexer builder flattens them. A divided indexer
+            # flattens its verification rows too, because consecutive global
+            # tokens need not extend this rank's own prefix by one key.
             starts = common.query_start_loc[: num_decodes + 1]
+            # Not num_tokens: a uniform step pads it, and this branch now takes
+            # uniform steps too.
+            covered = int(common.query_start_loc_cpu[num_decodes])
             request = torch.arange(num_decodes, device=self.device).repeat_interleave(
-                starts.diff(), output_size=num_tokens
+                starts.diff(), output_size=covered
             )
-            token = torch.arange(num_tokens, device=self.device)
+            token = torch.arange(covered, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
-            table, num_decodes, rows = table[request], num_tokens, 1
-        rule = self.sdsa_config.fused("decode")
+            if self._decode_core_table is None:
+                table = table[request]
+            else:
+                columns = table.shape[1]
+                if covered * columns > self._decode_core_table.numel():
+                    raise ValueError("SDSA core decode table exceeds builder capacity")
+                core_out = self._decode_core_table[: covered * columns].view(
+                    covered, columns
+                )
+                torch.index_select(table, 0, request, out=core_out)
+                table = core_out
+            if self._decode_core_table is not None:
+                decode_indexer = table
+            elif self._decode_indexer_table is None:
+                decode_indexer = decode_indexer[request]
+            else:
+                columns = decode_indexer.shape[1]
+                if covered * columns > self._decode_indexer_table.numel():
+                    raise ValueError(
+                        "SDSA indexer decode table exceeds builder capacity"
+                    )
+                out = self._decode_indexer_table[: covered * columns].view(
+                    covered, columns
+                )
+                torch.index_select(decode_indexer, 0, request, out=out)
+                decode_indexer = out
+            num_decodes, rows = covered, 1
+        if self.shard_indexer:
+            # The rows hold whole-context lengths; a divided indexer scores
+            # only this rank's share of them.
+            lengths = dcp_local_count(
+                lengths, self.dcp_rank, self.dcp_world_size, interleave
+            )
+        rule = self.sdsa_config.fused("decode", self.dcp_world_size)
         fused = _fused(rule, lengths)
         dense_lens = fused_lens = None
         if rule is not True:
@@ -235,10 +436,12 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 context_lens=tuple(seq_lens[requests].tolist()),
                 seq_lens=common.seq_lens[requests],
                 block_table=common.block_table_tensor[requests],
+                indexer_table=whole_indexer[requests],
                 sample_offsets=self.sample_offsets,
                 heads=self.heads,
                 config=self.sdsa_config,
                 kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                interleave=interleave,
             )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
@@ -256,6 +459,12 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             fused_ends=self.fused_ends.view(-1),
             sample_offsets=self.sample_offsets,
             prefill=prefill,
+            kv_interleave=interleave,
+            shard_indexer=self.shard_indexer,
+            dcp_rank=self.dcp_rank,
+            dcp_world_size=self.dcp_world_size,
+            indexer_table=decode_indexer,
+            indexer_slots=write_slots,
         )
 
 
@@ -352,6 +561,18 @@ _NVFP4_PREFILL_FMHA_ROWS = 256
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
 _NVFP4_CONVERT_WARPS = 4
+# An LSE carves 2 KiB per row per head out of the core workspace, which is the
+# kernel's own arithmetic; an over-carve fails kernel selection, not silently.
+# The split-KV scratch's own need is bounded by the SM count, near 4.7 MiB.
+_CORE_SOFTMAX_STATS_BYTES = 256 * 8  # per row, per head
+_CORE_MULTI_CTA_RESERVE = 16 << 20
+
+
+def _lse_row_cap(num_heads: int) -> int:
+    """Rows per launch whose softmax-statistics carve still leaves the
+    split-KV scratch its reserve."""
+    usable = _CORE_WORKSPACE_BYTES - _CORE_MULTI_CTA_RESERVE
+    return max(1, usable // (num_heads * _CORE_SOFTMAX_STATS_BYTES))
 
 
 def _nvfp4_prefill_launches(
@@ -457,6 +678,15 @@ class SdsaAttentionImpl(AttentionImpl):
     range, which the BMM scales restore.
     """
 
+    # Every core's rows are normalised to base 2 before the combine.
+    lse_base_on_e: bool = False
+
+    # The indexer localizes every verification prefix before selection.
+    supports_mtp_with_cp_non_trivial_interleave_size = True
+    supports_dcp: bool = True
+    # The merge needs a weight per decode row, and the cores give us one.
+    can_return_lse_for_decode: bool = True
+
     supports_quant_query_input = True
 
     def __init__(
@@ -482,9 +712,15 @@ class SdsaAttentionImpl(AttentionImpl):
             raise ValueError("SDSA requires one KV head")
         if head_size != SDSA_CORE_HEAD_SIZE:
             raise NotImplementedError("SDSA core attention serves head size 256")
+        # dcp_world_size and dcp_rank come from the base. Sharding gathers the
+        # group's head shards, so each rank attends that many heads.
+        self.core_heads = num_heads * self.dcp_world_size
         # trtllm_fmha_kernel_launcher.cu: num_qo_heads / num_kv_heads <= 128.
-        if num_heads > 128:
-            raise NotImplementedError("SDSA core attention serves at most 128 heads")
+        if self.core_heads > 128:
+            raise NotImplementedError(
+                "SDSA core attention serves at most 128 heads, and decode "
+                f"context parallelism asks for {num_heads} x {self.dcp_world_size}"
+            )
         if kv_cache_dtype not in SdsaAttentionBackend.supported_kv_cache_dtypes:
             raise NotImplementedError(
                 f"SDSA core does not support {kv_cache_dtype} K/V"
@@ -500,11 +736,13 @@ class SdsaAttentionImpl(AttentionImpl):
         if kv_sharing_target_layer_name is not None:
             raise NotImplementedError("SDSA does not support KV sharing")
         self.num_heads = num_heads
-        # The fewest core requests per token that each fit the Q64 tile.
+        # The fewest core requests per token that each fit the Q64 tile. Over
+        # the gathered heads, which is what the cores are given.
         self.requests_per_token = next(
             n
-            for n in range(1, num_heads + 1)
-            if num_heads % n == 0 and num_heads // n <= _CORE_HEADS_PER_REQUEST
+            for n in range(1, self.core_heads + 1)
+            if self.core_heads % n == 0
+            and self.core_heads // n <= _CORE_HEADS_PER_REQUEST
         )
         self.head_size = head_size
         self.scale = float(scale)
@@ -515,6 +753,12 @@ class SdsaAttentionImpl(AttentionImpl):
         # converted to FP8); nvfp4_kv adds the packed layout and the conversion.
         self.fp8_kv = is_quantized_kv_cache(kv_cache_dtype)
         self.nvfp4_kv = kv_cache_dtype == "nvfp4"
+        if self.nvfp4_kv and self.dcp_world_size > 1:
+            # The NVFP4 conversion paths do not write the partials and the LSE
+            # that the cross-rank merge below reads.
+            raise NotImplementedError(
+                "SDSA with NVFP4 K/V does not support decode context parallelism"
+            )
         if self.nvfp4_kv and not has_nvfp4_kv_conversion():
             raise NotImplementedError(
                 "SDSA with NVFP4 K/V needs FlashInfer's conversion by key position "
@@ -534,6 +778,13 @@ class SdsaAttentionImpl(AttentionImpl):
         # takes a bit per possible key.
         self.max_keys = vllm_config.model_config.max_model_len + drafts + 1
         self.decode_rows = 1 + drafts
+        # The engine chooses how the ranks exchange their partials. Both take
+        # the same arguments, so this is the whole of the choice.
+        self.combine = (
+            dcp_a2a_lse_reduce
+            if vllm_config.parallel_config.dcp_comm_backend == "a2a"
+            else cp_lse_ag_out_rs
+        )
 
     def do_kv_cache_update(
         self,
@@ -592,14 +843,24 @@ class SdsaAttentionImpl(AttentionImpl):
             from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
             self.counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-                _CORE_MAX_ROWS, self.num_heads, num_compute_units(query.device.index)
+                _CORE_MAX_ROWS, self.core_heads, num_compute_units(query.device.index)
             )
         counters = manager.get_persistent(
-            ("sdsa_core_counters", self.num_heads),
+            ("sdsa_core_counters", self.core_heads),
             (self.counter_bytes,),
             torch.uint8,
             zero_init=True,
         )
+        sharded = self.dcp_world_size > 1
+        lse_head_major = None
+        if sharded:
+            # Head-major for FA4. Asked for here because the profiling run
+            # locks the manager, and a later key is refused.
+            lse_head_major = manager.get_persistent(
+                ("sdsa_lse_head_major", self.core_heads),
+                (self.core_heads * self.topk_indices_buffer.shape[0],),
+                torch.float32,
+            )
         # The kernel reads a K and a V slot list per request; ours are one list
         # per token, repeated for each of its requests.
         max_tokens, top_k = self.topk_indices_buffer.shape
@@ -647,10 +908,27 @@ class SdsaAttentionImpl(AttentionImpl):
                     * decode_region
                 ),
             )
+        if sharded:
+            layout.extend(
+                [
+                    ((max_tokens, self.core_heads, self.head_size), output.dtype),
+                    ((max_tokens, self.core_heads), torch.float32),
+                ]
+            )
         scratch = manager.get_simultaneous(*layout)
         block_tables, counts = scratch[:2]
+        cursor = 2
         if self.nvfp4_kv:
-            converted, compact_scratch = scratch[2:]
+            converted, compact_scratch = scratch[cursor : cursor + 2]
+            cursor += 2
+        dest, core_lse = output, None
+        if sharded:
+            dest, core_lse = scratch[cursor : cursor + 2]
+            own_keys = manager.get_persistent(
+                ("sdsa_own_keys", self.dcp_world_size),
+                (max_tokens, top_k),
+                torch.int32,
+            )
         if attn_metadata is None:
             return output.zero_()
         num_tokens = attn_metadata.num_actual_tokens
@@ -660,6 +938,19 @@ class SdsaAttentionImpl(AttentionImpl):
         assert isinstance(indexer, SdsaIndexerMetadata)
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
+        # The ranks pick the same keys, in whole-context positions, but each
+        # holds only the ones dealt to it. The slot kernel reads this rank's
+        # own block table, so it is given this rank's own positions.
+        picked = self.topk_indices_buffer
+        if sharded:
+            picked = dcp_own_selection(
+                picked[:decode_tokens],
+                self.dcp_world_size,
+                self.dcp_rank,
+                indexer.kv_interleave,
+                own_keys[:decode_tokens],
+            )
+            query = get_dcp_group().all_gather(query, dim=1)
 
         block_scales = None
         if self.nvfp4_kv:
@@ -690,7 +981,7 @@ class SdsaAttentionImpl(AttentionImpl):
             bmm1_scale *= 6.0
             bmm2_scale *= 6.0
 
-        def flash(q, out, page_table, lengths, **kwargs) -> None:
+        def flash(q, out, page_table, lengths, *, lse_out=None, **kwargs) -> None:
             # A 0-dim scale expands to stride 0 everywhere; for one row PyTorch
             # calls that contiguous, so FA4 passes it on and CuTe rejects the 0
             # last stride.
@@ -699,6 +990,10 @@ class SdsaAttentionImpl(AttentionImpl):
                 if self.fp8_kv
                 else None
             )
+            # FA4 layout: [batch, heads, seqlen], or [heads, total_q] with
+            # cu_seqlens_q. The last stride must be 1.
+            if lse_out is not None:
+                kwargs.update(lse=lse_out, return_lse=True)
             _flash_attn_fwd(
                 q,
                 key_cache,
@@ -717,9 +1012,19 @@ class SdsaAttentionImpl(AttentionImpl):
             an equal share of its heads, whose K and V lists are slots[r]
             ("token")."""
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
-            out = output[tokens].view_as(q)
+            out = dest[tokens].view_as(q)
+            lse = None if core_lse is None else core_lse[tokens].view(len(lengths), -1)
             if core == "fa4":
-                flash(q[:, None], out[:, None], slots, lengths, num_splits=0)
+                # q is [rows, 1, heads, D], so FA4 wants [rows, heads, 1].
+                # Not lse[:, None]: same numbers, wrong axis order.
+                flash(
+                    q[:, None],
+                    out[:, None],
+                    slots,
+                    lengths,
+                    num_splits=0,
+                    lse_out=None if lse is None else lse[..., None],
+                )
                 return
             trtllm_batch_decode_with_kv_cache(
                 q,
@@ -735,6 +1040,8 @@ class SdsaAttentionImpl(AttentionImpl):
                 uses_shared_paged_kv_idx=False,
                 multi_ctas_kv_counter_buffer=counters,
                 sparse_top_k=top_k,
+                lse=lse,
+                return_lse=lse is not None,
             )
 
         def converted_attention(tokens, tables, lengths, launch_rows) -> None:
@@ -772,6 +1079,8 @@ class SdsaAttentionImpl(AttentionImpl):
         ):
             split = 1
         tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
+        if core_lse is not None and self.decode_core == "token":
+            tokens_per_launch = min(tokens_per_launch, _lse_row_cap(self.core_heads))
         if self.nvfp4_kv and decode_tokens:
             from flashinfer.sdsa.token_sparse import (
                 compact_nvfp4_kv_cache,
@@ -858,7 +1167,7 @@ class SdsaAttentionImpl(AttentionImpl):
             stop = min(start + tokens_per_launch, decode_tokens_left)
             num_rows = (stop - start) * split
             token_sparse_kv_indices(
-                self.topk_indices_buffer[start:stop],
+                picked[start:stop],
                 indexer.token_requests[start:stop],
                 indexer.block_table,
                 block_tables=block_tables,
@@ -940,23 +1249,72 @@ class SdsaAttentionImpl(AttentionImpl):
             tokens, unions = slice(decode_tokens, num_tokens), prefill.unions
             sizes = self.valid_counts_buffer[: len(unions)]
             if prefill.core == "union":
+                # A union is varlen, so FA4 wants [heads, total_q]. A transpose
+                # gives the wrong last stride, so copy back.
+                lse_scratch = None
+                if core_lse is not None:
+                    # Flat then viewed: a column slice is not contiguous.
+                    wide = num_tokens - decode_tokens
+                    lse_scratch = lse_head_major[: self.core_heads * wide].view(
+                        self.core_heads, wide
+                    )
+                    # Persistent and not zeroed, and the copy-back overwrites
+                    # every prefill row, so seed it.
+                    lse_scratch.fill_(-torch.inf)
                 flash(
-                    query[tokens].view(-1, self.num_heads, self.head_size),
-                    output[tokens].view(-1, self.num_heads, self.head_size),
+                    query[tokens].view(-1, self.core_heads, self.head_size),
+                    dest[tokens].view(-1, self.core_heads, self.head_size),
                     unions,
                     sizes,
                     cu_seqlens_q=prefill.batch_starts,
                     max_seqlen_q=prefill.group,
                     mask_mod=sdsa_mask_mod,
                     aux_tensors=[prefill.mask],
+                    lse_out=lse_scratch,
                 )
+                if lse_scratch is not None:
+                    core_lse[tokens].copy_(lse_scratch.T)
             else:  # each one-token group's union is its token's slots
-                for start in range(0, len(unions), _CORE_MAX_ROWS):
-                    part = slice(start, start + _CORE_MAX_ROWS)
+                chunk = _CORE_MAX_ROWS
+                if core_lse is not None and prefill.core == "token":
+                    chunk = min(chunk, _lse_row_cap(self.core_heads))
+                for start in range(0, len(unions), chunk):
+                    part = slice(start, start + chunk)
                     slots, first = unions[part], decode_tokens + start
                     if prefill.core == "token":  # as the K and the V list
                         slots = block_tables[: len(slots)]
                         slots.copy_(unions[part, None, :top_k])
                     tokens = slice(first, first + len(slots))
                     per_token(prefill.core, tokens, slots, sizes[part])
+        if core_lse is not None:
+            # An empty row is undefined, so the combine needs -inf there.
+            # After the launches: a launch covers every live row.
+            # This rank's keys, not the group's: a row can have keys and none
+            # of them here, and that row must weigh nothing in the merge.
+            # Decode rows only: union prefill repacks this buffer by group,
+            # so its rows are not tokens.
+            empty = (picked[:decode_tokens] == -1).all(-1)
+            core_lse[:decode_tokens].masked_fill_(empty[:, None], -torch.inf)
+            # A prefill row has keys of the whole context and may hold none of
+            # them here. FlashAttention 4 already writes -inf for a row it
+            # attends nothing for; the token core leaves what was there.
+            if prefill is not None and prefill.core == "token":
+                none_here = self.valid_counts_buffer[: num_tokens - decode_tokens] == 0
+                core_lse[decode_tokens:num_tokens].masked_fill_(
+                    none_here[:, None], -torch.inf
+                )
+            # One conversion per phase, not one per launch.
+            if not _CORE_LSE_IS_BASE2[self.decode_core]:
+                core_lse[:decode_tokens].mul_(_LOG2E)
+            if prefill is not None and not _CORE_LSE_IS_BASE2[prefill.core]:
+                core_lse[decode_tokens:num_tokens].mul_(_LOG2E)
+            # Every core's rows are base 2 by here, so the combine is told so.
+            output[:num_tokens].copy_(
+                self.combine(
+                    dest[:num_tokens],
+                    core_lse[:num_tokens],
+                    get_dcp_group(),
+                    is_lse_base_on_e=False,
+                )
+            )
         return output[:num_tokens]

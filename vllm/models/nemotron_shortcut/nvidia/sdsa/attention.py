@@ -15,6 +15,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -41,6 +42,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _arena_layout,
     _rows,
     _top_k,
+    decode_score_shape,
     indexer_page_factor,
     indexer_pages,
     reserve,
@@ -49,7 +51,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     write_index_qk,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -57,6 +59,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.ops.dcp import dcp_merge_selection
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -225,13 +228,22 @@ class SdsaAttention(nn.Module):
             persistent=False,
         )
         self.mask = buffers.mask
-        # A TP rank's decode score rows, each padded to a multiple of 4 floats
+        # A rank's decode score rows, each padded to a multiple of 4 floats
         # because gvr_2 loads them as float4.
+        parallel = vllm_config.parallel_config
+        self.dcp_world_size = parallel.decode_context_parallel_size
         self.decode_scores = (
-            (cdiv(scheduler.max_num_seqs, tp) * self.decode_rows,
-             round_up(self.max_model_len, 4)),
+            decode_score_shape(
+                sdsa_config=sdsa_config,
+                max_requests=scheduler.max_num_seqs,
+                decode_rows=self.decode_rows,
+                tp_world_size=tp,
+                dcp_world_size=self.dcp_world_size,
+                interleave=parallel.cp_kv_cache_interleave_size,
+                max_model_len=self.max_model_len,
+            ),
             torch.float32,
-        )  # fmt: skip
+        )
         self.layer_name = f"{prefix}{SDSA_INDEXER_SUFFIX}"
         context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in context:
@@ -360,13 +372,15 @@ class SdsaAttention(nn.Module):
                 self.max_model_len,
                 topk_workspace,
                 self.sdsa_config,
+                self.dcp_world_size,
             )
             return
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
         assert isinstance(metadata, SdsaIndexerMetadata)
-        # The indexer cache and the core share one block table and slot mapping.
-        block_table = metadata.block_table
+        # The indexer's own pages and places: whole on every rank, while the
+        # core's table holds only this rank's keys.
+        block_table = metadata.indexer_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
         num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
 
@@ -375,10 +389,10 @@ class SdsaAttention(nn.Module):
         key_cache, key_scales = indexer_pages(
             self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
         )
-        slot_mapping = get_forward_context().slot_mapping
-        assert isinstance(slot_mapping, dict)
         num_keys = metadata.num_actual_tokens
-        slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        # The indexer's own places. The group slot mapping is the core's, and
+        # holds -1 for a key another rank owns.
+        slots = metadata.indexer_slots[:num_keys]
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
@@ -426,6 +440,11 @@ class SdsaAttention(nn.Module):
             tp = get_tp_group()
             share = cdiv(num_decodes, tp.world_size)
             first = tp.rank_in_group * share
+            if metadata.shard_indexer:
+                # DCP sits inside the TP group, so a rank holds only its own
+                # keys. It cannot select for a request whose keys it lacks:
+                # every rank selects every request, and the merge shares them.
+                share, first = num_decodes, 0
             mine = slice(first, min(first + share, num_decodes))
             rows = slice(first * rows_per_decode, mine.stop * rows_per_decode)
             out = self.topk_indices[rows]
@@ -450,7 +469,22 @@ class SdsaAttention(nn.Module):
                 self._fused_decode(
                     metadata, mine, *query_rows, *keys, out, topk_workspace
                 )
-            if tp.world_size > 1:  # the last rank's tail is padding
+            if metadata.shard_indexer and count > 0:
+                # count is num_decodes on every rank here, so the merge below
+                # is not in fact conditional. Keep it that way: it collectives.
+                rows_out = self.topk_indices[rows]
+                scores = manager.get_simultaneous(self.decode_scores)[0]
+                self.topk_indices[rows] = dcp_merge_selection(
+                    rows_out,
+                    scores[: len(rows_out)].gather(
+                        1, rows_out.clamp(min=0).to(torch.int64)
+                    ),
+                    get_dcp_group(),
+                    metadata.dcp_rank,
+                    metadata.dcp_world_size,
+                    metadata.kv_interleave,
+                )
+            elif tp.world_size > 1:  # the last rank's tail is padding
                 own = self.topk_indices[
                     first * rows_per_decode : (first + share) * rows_per_decode
                 ]
@@ -489,7 +523,7 @@ class SdsaAttention(nn.Module):
             self.decode_requests[:count],
             metadata.fused_ends[128 * mine.start : 128 * mine.stop],
             fused_lens[mine],
-            metadata.block_table[mine],
+            metadata.indexer_table[mine],
             max_context=self.max_model_len,
             sample_offsets=metadata.sample_offsets,
         )

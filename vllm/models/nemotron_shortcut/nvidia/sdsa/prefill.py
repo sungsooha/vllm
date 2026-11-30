@@ -31,12 +31,22 @@ from vllm import envs
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import (
+    get_dcp_group,
+    get_dcp_world_size_and_rank,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.ops.dcp import (
+    dcp_local_bound,
+    dcp_local_count,
+    dcp_merge_selection,
+    dcp_own_selection,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -135,7 +145,15 @@ class SdsaConfig:
             return "token"
         return "union" if heads <= 32 and context <= 64 * rows else "token"
 
-    def fused(self, phase: Literal["decode", "prefill"]) -> bool | tuple[int, int]:
+    def fused(
+        self, phase: Literal["decode", "prefill"], dcp_world_size: int = 1
+    ) -> bool | tuple[int, int]:
+        if self.shard_indexer and dcp_world_size > 1:
+            # The ranks merge their selections, and the merge reads the scores,
+            # which the fused selector does not return. The profiling reserve
+            # and the step must resolve the same rule, or the step asks for
+            # scratch the locked workspace does not hold.
+            return False
         rule = self.decode_fused if phase == "decode" else self.prefill_fused
         return phase == "prefill" if rule == "auto" else rule
 
@@ -194,6 +212,32 @@ def indexer_page_factor(
     if sdsa_config.shard_indexer:
         return 1
     return parallel_config.decode_context_parallel_size
+
+
+def decode_score_shape(
+    *,
+    sdsa_config: SdsaConfig,
+    max_requests: int,
+    decode_rows: int,
+    tp_world_size: int,
+    dcp_world_size: int,
+    interleave: int,
+    max_model_len: int,
+) -> tuple[int, int]:
+    """A rank's decode score scratch: rows, then width.
+
+    Whole, the TP ranks split the requests and each scores the whole context.
+    Divided, a rank cannot select for a request whose keys it lacks, so it
+    takes every request and scores only its own: more rows, each as wide as
+    its own table holds."""
+    divided = sdsa_config.shard_indexer and dcp_world_size > 1
+    requests = max_requests if divided else cdiv(max_requests, tp_world_size)
+    width = (
+        dcp_local_bound(max_model_len, dcp_world_size, interleave)
+        if divided
+        else max_model_len
+    )
+    return requests * decode_rows, round_up(width, 4)
 
 
 # The sweep's threshold is a row's RANK-th largest sampled score, and a row has
@@ -603,6 +647,7 @@ def reserve(
     max_context: int,
     topk_workspace: torch.Tensor,
     config: SdsaConfig,
+    dcp_world_size: int = 1,
 ) -> None:
     """Request, in the profiling run, the arena of the largest step: at most
     `max_requests` requests, `max_tokens` query tokens and `max_context` keys
@@ -622,7 +667,7 @@ def reserve(
         _sample_capacity(max_context),
         panel_rows,
         config,
-        config.fused("prefill") is not True,
+        config.fused("prefill", dcp_world_size) is not True,
     )
     sample_scores, sample_top = manager.get_simultaneous(*layout)[2:4]
     _arrivals()
@@ -706,6 +751,12 @@ class SdsaPrefillPlan:
     are its `first_row` decode rows, then the tiles' rows; `query_slots` maps
     the step's query tokens to them."""
 
+    def _own_count(self, lengths: torch.Tensor) -> torch.Tensor:
+        """How many of the first `lengths` keys this rank holds."""
+        return dcp_local_count(
+            lengths, self.dcp_rank, self.dcp_world_size, self.kv_interleave
+        )
+
     def __init__(
         self,
         *,
@@ -714,16 +765,28 @@ class SdsaPrefillPlan:
         context_lens: tuple[int, ...],
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
+        indexer_table: torch.Tensor,
         sample_offsets: torch.Tensor,
         heads: int,
         config: SdsaConfig,
         kv_cache_dtype: str = "auto",
+        interleave: int = 1,
     ) -> None:
         num_requests = len(query_lens)
+        # The core's pages, this rank's own. Scoring uses `indexer_table`,
+        # which reaches the whole context on every rank.
         self.block_table = block_table
+        self.indexer_table = indexer_table
         self.config = config
         self.query_lens, self.context_lens = query_lens, context_lens
         device = block_table.device
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank()
+        self.kv_interleave = interleave
+        # Divided, this rank scores only its own keys, so every length it
+        # scores against is its own count rather than the whole context.
+        self.shard_indexer = config.shard_indexer and self.dcp_world_size > 1
+        # Grown to the widest selection this step asks for, then reused.
+        self._own_keys: torch.Tensor | None = None
 
         # Every request occupies whole 128-query tiles. Row r of a tile holds
         # query query_rows[r] and sees keys < ends[r] (causal); padding rows
@@ -758,30 +821,57 @@ class SdsaPrefillPlan:
             is_query_row, ends - context_len_array[tile_request, None], -(2**30)
         )
         offsets = async_tensor_h2d(offsets.astype(np.int32), device)
+        row_ends = (seq_lens[tile_requests, None] + offsets).clamp(min=0).flatten()
+        max_context = max(context_lens)
+        if self.shard_indexer:
+            row_ends = self._own_count(row_ends)
+            seq_lens = self._own_count(seq_lens)
+            max_context = dcp_local_bound(
+                max_context, self.dcp_world_size, self.kv_interleave
+            )
         self.tiles = SdsaTiles(
             tile_requests,
-            (seq_lens[tile_requests, None] + offsets).clamp(min=0).flatten(),
+            row_ends,
             seq_lens,
-            block_table,
-            max_context=max(context_lens),
+            indexer_table,
+            max_context=max_context,
             sample_offsets=sample_offsets,
         )
         # The indexer has one head, so the TP ranks split its query tiles
         # instead (sequence parallel): rank r selects a contiguous run of them,
         # the runs balanced by their key tiles, and the ranks all-gather the
-        # selections (`run`).
+        # selections (`run`). The sharing is what DCP takes away, below.
         tp = get_tp_group()
         work = np.cumsum((ends.max(1) + 127) // 128)
         shares = work[-1] * np.arange(1, tp.world_size) / tp.world_size
         self.tile_runs = np.r_[0, np.searchsorted(work, shares), len(work)]
         first, last = self.tile_runs[tp.rank_in_group : tp.rank_in_group + 2]
+        # DCP sits inside the TP group, so the ranks hold different keys. A
+        # selection becomes slots of the rank that turned it, so sharing them
+        # would give a rank another rank's keys. Each rank selects every tile.
+        self.share_selections = self.dcp_world_size == 1
+        if not self.share_selections:
+            first, last = 0, len(work)
 
         # Panels: runs of whole tiles of one selector, a dense one within
         # _dense_tiles of its rows' longest end (its score width).
-        fused = _fused(config.fused("prefill"), context_len_array[tile_request])
+        fused = _fused(
+            config.fused("prefill", self.dcp_world_size),
+            context_len_array[tile_request],
+        )
+        # The widths come from the host's whole-context ends, not this rank's
+        # own, even when it scores only its own keys. The panels decide how many
+        # times the ranks merge, and one merge is one collective, so a width
+        # that differed by rank would hang. It costs scratch, never correctness:
+        # the kernels read each row only up to its own end.
         self.panels: list[tuple[int, int, int]] = []  # begin, end, dense width
         for tile in range(first, last):
-            width = 0 if fused[tile] else round_up(int(ends[tile].max()), 4)
+            end = int(ends[tile].max())
+            if self.shard_indexer:
+                # A bound off the whole-context end: the same on every rank,
+                # and small enough for the pages this rank actually holds.
+                end = dcp_local_bound(end, self.dcp_world_size, self.kv_interleave)
+            width = 0 if fused[tile] else round_up(end, 4)
             if self.panels:
                 begin, end, panel_width = self.panels[-1]
                 merged = max(width, panel_width)
@@ -888,7 +978,7 @@ class SdsaPrefillPlan:
                 indexer_scores(
                     tile_query,
                     key_cache,
-                    self.block_table,
+                    self.indexer_table,
                     ends.view(-1, 8).amax(1),
                     requests=tiles.group_requests[16 * begin : 16 * end],
                     scores=scores,
@@ -918,6 +1008,29 @@ class SdsaPrefillPlan:
                     topk_workspace,
                     self.config,
                 )
+            if self.shard_indexer:
+                # This rank's own Top-K, as local ids; the merge makes them
+                # global again, which is what dcp_own_selection expects.
+                positions = dcp_merge_selection(
+                    positions,
+                    scores.gather(1, positions.clamp(min=0).to(torch.int64)),
+                    get_dcp_group(),
+                    self.dcp_rank,
+                    self.dcp_world_size,
+                    self.kv_interleave,
+                )
+            if self.dcp_world_size > 1:
+                rows_here, width = positions.shape
+                keys = self._own_keys
+                if keys is None or keys.shape[1] != width or len(keys) < rows_here:
+                    keys = self._own_keys = positions.new_empty(rows_here, width)
+                positions = dcp_own_selection(
+                    positions,
+                    self.dcp_world_size,
+                    self.dcp_rank,
+                    self.kv_interleave,
+                    keys[:rows_here],
+                )
             if self.core != "union":  # each token's Top-K keys as its slots
                 _token_slots(
                     positions,
@@ -940,10 +1053,12 @@ class SdsaPrefillPlan:
                 union=self.unions,
                 union_sizes=valid_counts,
                 mask=mask,
-                num_keys=tiles.max_context,
+                # This rank's own coordinates: its table reaches no further,
+                # and a larger bound is refused.
+                num_keys=min(tiles.max_context, PAGE * self.block_table.shape[1]),
             )
         tp = get_tp_group()
-        if tp.world_size > 1:  # every rank's unions, their sizes and mask rows
+        if tp.world_size > 1 and self.share_selections:  # unions, sizes, masks
             width = min(self.unions.shape[1], 128 * tiles.key_tiles)
             words = min(mask.shape[1], 4 * tiles.key_tiles)
             rank = tp.rank_in_group
