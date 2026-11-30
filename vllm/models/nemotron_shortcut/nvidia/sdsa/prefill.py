@@ -28,6 +28,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm import envs
+from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
@@ -86,6 +87,8 @@ class SdsaConfig:
     prefill_fused: bool | tuple[int, int] | Literal["auto"] = "auto"
     """Which prefill requests take the fused selector: all, none, or those with
     context in [lo, hi). "auto" fuses all."""
+    shard_indexer: bool = False
+    """Divide the indexer cache over the DCP ranks instead of copying it."""
 
     # FA4's tile holds 128 query rows; trtllm-gen's token-sparse tile 64 heads.
     # Packed NVFP4 K/V is converted to FP8 per selected token, so only the token
@@ -171,6 +174,7 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
         decode_fused=getattr(text_config, "sdsa_decode_fused", "auto"),
         prefill_core=getattr(text_config, "sdsa_prefill_core", "auto"),
         prefill_fused=getattr(text_config, "sdsa_prefill_fused", "auto"),
+        shard_indexer=getattr(text_config, "sdsa_shard_indexer", False),
     )
     logger.info_once(
         "SDSA: %s; k cache + indexer dot product dtype from %s",
@@ -179,6 +183,17 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
         scope="global",
     )
     return sdsa_config
+
+
+def indexer_page_factor(
+    sdsa_config: SdsaConfig, parallel_config: ParallelConfig
+) -> int:
+    """How many indexer pages one core page holds. It is 1 at a single rank and
+    1 again once the indexer is divided, because then it shares the core's
+    addressing."""
+    if sdsa_config.shard_indexer:
+        return 1
+    return parallel_config.decode_context_parallel_size
 
 
 # The sweep's threshold is a row's RANK-th largest sampled score, and a row has

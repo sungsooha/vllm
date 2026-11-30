@@ -41,6 +41,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _arena_layout,
     _rows,
     _top_k,
+    indexer_page_factor,
     indexer_pages,
     reserve,
     union_columns,
@@ -56,7 +57,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
 E4M3 = torch.float8_e4m3fn
@@ -76,6 +77,18 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         key_bytes = sum(INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
         super().__init__(key_bytes, torch.uint8, prefix, cache_config)
         self.sdsa_config = sdsa_config
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # A whole indexer spans, in one block, what the core's block spans
+        # across all ranks; a divided one shares the core's blocks and sharding.
+        factor = indexer_page_factor(self.sdsa_config, vllm_config.parallel_config)
+        layer_config = super().get_kv_cache_config(vllm_config)
+        spec = dataclasses.replace(
+            layer_config.spec,
+            block_size=layer_config.spec.block_size * factor,
+            dcp_sharded=factor == 1,
+        )
+        return dataclasses.replace(layer_config, spec=spec)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend
