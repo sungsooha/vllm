@@ -1924,3 +1924,184 @@ class MLADCPManager:
 
 
 _CORRECT_ATTN_CP_OUT_KERNEL = CorrectAttnCPOutKernel()
+
+
+def dcp_key_owner(position: torch.Tensor, world: int, interleave: int):
+    """Which rank holds a key, and where in its own cache it sits."""
+    run = position // interleave
+    return run % world, (run // world) * interleave + position % interleave
+
+
+def dcp_local_count(
+    lengths: torch.Tensor, rank: int, world: int, interleave: int
+) -> torch.Tensor:
+    """How many of the first `lengths` keys this rank owns."""
+    runs, remainder = lengths // interleave, lengths % interleave
+    rounds, extra = runs // world, runs % world
+    whole = torch.where(rank < extra, interleave, 0)
+    tail = torch.where(rank == extra, remainder, whole)
+    # torch.where against a plain int widens to int64; keep the caller's width.
+    return (rounds * interleave + tail).to(lengths.dtype)
+
+
+def dcp_local_bound(length: int, world: int, interleave: int) -> int:
+    """A scratch width that covers any rank's share of the first `length`.
+
+    The same for every rank, so one merge reads one width. A row's own limit
+    is dcp_local_count, which is exact.
+    """
+    runs = -(-length // interleave)
+    return min(length, -(-runs // world) * interleave)
+
+
+def dcp_global_position(
+    local: torch.Tensor, rank: int, world: int, interleave: int
+) -> torch.Tensor:
+    """The inverse of dcp_key_owner: a rank's own index back to a global key."""
+    return (
+        (local // interleave) * (interleave * world)
+        + rank * interleave
+        + (local % interleave)
+    )
+
+
+_ID_MASK = 0xFFFFFFFF
+_NO_CANDIDATE = -(2**63)
+
+
+def dcp_selection_keys(
+    scores: torch.Tensor,
+    local_ids: torch.Tensor,
+    rank: int,
+    world: int,
+    interleave: int,
+) -> torch.Tensor:
+    """One sortable int64 per candidate: its score, then its global key id."""
+    # Adding zero turns -0.0 into +0.0, so equal scores share one key.
+    bits = (scores.to(torch.float32) + 0.0).view(torch.int32)
+    # As a signed int the bits of a negative float run backwards, so flip them.
+    ordered = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(torch.int64)
+    ids = dcp_global_position(local_ids.to(torch.int64), rank, world, interleave)
+    # The low half is the complement of the id, so a tie goes to the lower id.
+    keys = ordered * 2**32 + (_ID_MASK - ids)
+    return torch.where(local_ids < 0, _NO_CANDIDATE, keys)
+
+
+def dcp_merge_keys(keys: torch.Tensor, k: int) -> torch.Tensor:
+    """The global top-k ids out of every rank's candidate keys, [W, rows, c]."""
+    best = keys.permute(1, 0, 2).flatten(1).topk(k, dim=-1, sorted=True).values
+    ids = (_ID_MASK - (best & _ID_MASK)).to(torch.int32)
+    return torch.where(best == _NO_CANDIDATE, -1, ids)
+
+
+def dcp_merge_selection(
+    positions: torch.Tensor,
+    scores: torch.Tensor,
+    group,
+    rank: int,
+    world: int,
+    interleave: int,
+) -> torch.Tensor:
+    """Turn each rank's own top-k into the one global top-k, on every rank."""
+    keys = dcp_selection_keys(scores, positions, rank, world, interleave)
+    gathered = group.all_gather(keys.unsqueeze(0).contiguous(), dim=0)
+    return dcp_merge_keys(gathered, positions.shape[-1])
+
+
+def dcp_merge_topk(
+    scores: torch.Tensor,
+    local_ids: torch.Tensor,
+    world: int,
+    interleave: int,
+    k: int,
+) -> torch.Tensor:
+    """One exact global top-k from each shard's own top-k, as global key ids."""
+    ranks = torch.arange(world, device=local_ids.device).view(world, 1, 1)
+    ids = dcp_global_position(local_ids, ranks, world, interleave)
+    rows = ids.shape[1]
+    flat_scores = scores.permute(1, 0, 2).reshape(rows, -1)
+    flat_ids = ids.permute(1, 0, 2).reshape(rows, -1)
+    by_id = torch.argsort(flat_ids, dim=-1, stable=True)
+    flat_scores, flat_ids = flat_scores.gather(-1, by_id), flat_ids.gather(-1, by_id)
+    best = torch.argsort(flat_scores, dim=-1, descending=True, stable=True)[:, :k]
+    return flat_ids.gather(-1, best)
+
+
+@triton.jit
+def _dcp_own_selection_kernel(
+    positions,
+    out,
+    position_row_stride: tl.constexpr,
+    position_col_stride: tl.constexpr,
+    out_row_stride: tl.constexpr,
+    out_col_stride: tl.constexpr,
+    K: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    position = tl.load(
+        positions + row * position_row_stride + col * position_col_stride,
+        mask=col < K,
+        other=0,
+    )
+    run = position // INTERLEAVE
+    owned = (col < K) & (position >= 0) & (run % WORLD == RANK)
+    prefix = tl.cumsum(owned.to(tl.int32), 0)
+    count = tl.sum(owned.to(tl.int32), 0)
+    local = (run // WORLD) * INTERLEAVE + position % INTERLEAVE
+    tl.store(
+        out + row * out_row_stride + (prefix - 1) * out_col_stride,
+        local,
+        mask=owned,
+    )
+    tl.store(
+        out + row * out_row_stride + col * out_col_stride,
+        -1,
+        mask=(col < K) & (col >= count),
+    )
+
+
+def dcp_own_selection(
+    positions: torch.Tensor,
+    world: int,
+    rank: int,
+    interleave: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Keep the selected keys this rank holds, as its own positions, in `out`."""
+    rows, k = positions.shape
+    if rows == 0 or k == 0:
+        return out
+    if positions.is_cuda:
+        _dcp_own_selection_kernel[(rows,)](
+            positions,
+            out,
+            positions.stride(0),
+            positions.stride(1),
+            out.stride(0),
+            out.stride(1),
+            k,
+            world,
+            rank,
+            interleave,
+            triton.next_power_of_2(k),
+            num_warps=4 if k <= 2048 else 8,
+        )
+        return out
+    run = positions // interleave
+    mine = ((run % world) == rank) & (positions >= 0)
+    local = (run // world) * interleave + positions % interleave
+    slot = mine.cumsum(-1) - 1
+    out.fill_(-1)
+    # A dropped key scatters -1 into column k - 1, which only an all-kept row
+    # ever reaches.
+    out.scatter_(
+        1,
+        torch.where(mine, slot, torch.full_like(slot, k - 1)).to(torch.int64),
+        torch.where(mine, local, torch.full_like(local, -1)).to(out.dtype),
+    )
+    return out
