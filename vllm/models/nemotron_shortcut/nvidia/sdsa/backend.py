@@ -1212,6 +1212,28 @@ class SdsaAttentionImpl(AttentionImpl):
                     async_tensor_h2d(columns[2].astype(np.int32), device),
                 ]
             launches, token_groups, requests, offsets, dense = prefill.nvfp4_launches
+            # The rows hold whole-context key positions, and this rank's cache
+            # holds the keys dealt to it. The conversion indexes this rank's own
+            # block table, so give it this rank's own positions, as the decode
+            # path already does. Each row keeps the keys it owns, packed to the
+            # front; the sizes follow, because the rest of the row is -1 and the
+            # kernel would otherwise walk into it.
+            union_rows, union_sizes = prefill.unions, self.valid_counts_buffer
+            if sharded:
+                columns = torch.arange(union_rows.shape[1], device=union_rows.device)
+                whole = torch.where(
+                    columns < union_sizes[: len(union_rows), None],
+                    union_rows,
+                    union_rows.new_full((), -1),
+                )
+                union_rows = dcp_own_selection(
+                    whole,
+                    self.dcp_world_size,
+                    self.dcp_rank,
+                    indexer.kv_interleave,
+                    torch.empty_like(whole),
+                )
+                union_sizes = (union_rows >= 0).sum(-1).to(union_sizes.dtype)
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
@@ -1224,7 +1246,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 compact_nvfp4_kv_cache(
                     (key_cache, value_cache),
                     block_scales,
-                    prefill.unions[first:stop],
+                    union_rows[first:stop],
                     token_groups[first:stop],
                     requests[begin:end],
                     prefill.block_table,
@@ -1241,7 +1263,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     group_dense=dense[begin:end],
                     # Valid counts: TP ranks all-gather only the rows' columns
                     # that short contexts can fill; later ones may be stale.
-                    lengths=self.valid_counts_buffer[first:stop],
+                    lengths=union_sizes[first:stop],
                     tokens_per_program=_NVFP4_CONVERT_TOKENS,
                     num_warps=_NVFP4_CONVERT_WARPS,
                 )
