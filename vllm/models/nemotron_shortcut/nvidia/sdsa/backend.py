@@ -843,52 +843,6 @@ class SdsaAttentionImpl(AttentionImpl):
             layer._v_scale,
         )
 
-    def _reach(
-        self,
-        where: str,
-        rows: torch.Tensor,
-        table: torch.Tensor,
-        key_cache: torch.Tensor,
-        sharded: bool,
-        requests: torch.Tensor | None = None,
-    ) -> None:
-        """Refuse a read the kernel would make outside this rank's cache.
-
-        The conversion kernels read `table[request, key // page] * page + key
-        % page` and bound nothing themselves. Three things can land outside:
-        a key past the table's keys, a request past the table's rows, and a
-        block id past the cache's blocks. Raised, not logged, because only
-        rank 0 logs and the ranks that overrun are the others.
-        """
-        if not sharded or not rows.numel():
-            return
-        pages, page = table.shape[1], key_cache.shape[2]
-        reach = int(rows.max())
-        if reach >= pages * page:
-            raise ValueError(
-                f"SDSA NVFP4 divided {where}: key {reach} is past this rank's "
-                f"table of {pages} pages x {page} keys ({pages * page}); "
-                f"world {self.dcp_world_size} rank {self.dcp_rank}"
-            )
-        used = table
-        if requests is not None and requests.numel():
-            top = int(requests.max())
-            if top >= table.shape[0]:
-                raise ValueError(
-                    f"SDSA NVFP4 divided {where}: request {top} is past this "
-                    f"rank's table of {table.shape[0]} rows; world "
-                    f"{self.dcp_world_size} rank {self.dcp_rank}"
-                )
-            used = table[: top + 1]
-        blocks = int(used.max()) if used.numel() else -1
-        if blocks >= key_cache.shape[0]:
-            raise ValueError(
-                f"SDSA NVFP4 divided {where}: block {blocks} is past this "
-                f"rank's cache of {key_cache.shape[0]} blocks; the table holds "
-                f"{tuple(table.shape)}; world {self.dcp_world_size} rank "
-                f"{self.dcp_rank}"
-            )
-
     def forward(
         self,
         layer: torch.nn.Module,
@@ -1012,9 +966,6 @@ class SdsaAttentionImpl(AttentionImpl):
         assert isinstance(metadata, dict)
         indexer = metadata[self.indexer_name]
         assert isinstance(indexer, SdsaIndexerMetadata)
-        # One block size in the group, so one table: the indexer's metadata
-        # carries the core's, in the row space the conversions index.
-        core_table = indexer.block_table
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
         # The ranks pick the same keys, in whole-context positions, but each
@@ -1191,21 +1142,13 @@ class SdsaAttentionImpl(AttentionImpl):
                         min(end * rows_per_request, decode_tokens),
                     )
                     num_rows = (tokens.stop - tokens.start) * split
-                    self._reach(
-                        "decode groups",
-                        picked[tokens],
-                        core_table,
-                        key_cache,
-                        sharded,
-                        indexer.token_requests[tokens],
-                    )
                     compact_nvfp4_kv_cache(
                         (key_cache, value_cache),
                         block_scales,
                         picked[tokens],
                         indexer.token_requests[tokens],
                         group_ids[first:end],
-                        core_table,
+                        indexer.block_table,
                         decode_offsets[: end - first],
                         out=converted,
                         block_tables=block_tables,
@@ -1231,20 +1174,12 @@ class SdsaAttentionImpl(AttentionImpl):
                 for start in range(0, decode_tokens, per_launch):
                     tokens = slice(start, min(start + per_launch, decode_tokens))
                     num_rows = (tokens.stop - tokens.start) * split
-                    self._reach(
-                        "decode rows",
-                        picked[tokens],
-                        core_table,
-                        key_cache,
-                        sharded,
-                        indexer.token_requests[tokens],
-                    )
                     gather_nvfp4_kv_cache_by_position(
                         (key_cache, value_cache),
                         block_scales,
                         picked[tokens],
                         indexer.token_requests[tokens],
-                        core_table,
+                        indexer.block_table,
                         out=converted,
                         block_tables=block_tables,
                         seq_lens=counts,
@@ -1264,18 +1199,10 @@ class SdsaAttentionImpl(AttentionImpl):
         for start in range(0, decode_tokens_left, tokens_per_launch):
             stop = min(start + tokens_per_launch, decode_tokens_left)
             num_rows = (stop - start) * split
-            self._reach(
-                "decode slots",
-                picked[start:stop],
-                core_table,
-                key_cache,
-                sharded,
-                indexer.token_requests[start:stop],
-            )
             token_sparse_kv_indices(
                 picked[start:stop],
                 indexer.token_requests[start:stop],
-                core_table,
+                indexer.block_table,
                 block_tables=block_tables,
                 seq_lens=counts,
                 requests_per_token=split,
@@ -1337,9 +1264,6 @@ class SdsaAttentionImpl(AttentionImpl):
             # path already does. Each row keeps the keys it owns, packed to the
             # front; the sizes follow, because the rest of the row is -1 and the
             # kernel would otherwise walk into it.
-            # The plan's requests index its own rows, which are the batch's
-            # last ones: take the same rows of the core layer's table.
-            core_prefill_table = prefill.block_table
             union_rows, union_sizes = prefill.unions, self.valid_counts_buffer
             if sharded:
                 columns = torch.arange(union_rows.shape[1], device=union_rows.device)
@@ -1356,29 +1280,6 @@ class SdsaAttentionImpl(AttentionImpl):
                     torch.empty_like(whole),
                 )
                 union_sizes = (union_rows >= 0).sum(-1).to(union_sizes.dtype)
-            if sharded:
-                # Diagnostic: the kernel reads block_table[request, key // P]
-                # with no bound of its own, so a key past this rank's table
-                # walks off it. Say what the geometry is, and refuse with the
-                # numbers rather than let the kernel fault on them.
-                pages = core_prefill_table.shape[1]
-                page = key_cache.shape[2]
-                reach = int(union_rows.max()) if union_rows.numel() else -1
-                logger.info_once(
-                    "SDSA NVFP4 divided prefill: table %d pages x %d keys = %d, "
-                    "highest row key %d, rows %s, largest row count %d, "
-                    "world %d rank %d",
-                    pages,
-                    page,
-                    pages * page,
-                    reach,
-                    tuple(union_rows.shape),
-                    int(union_sizes.max()) if union_sizes.numel() else -1,
-                    self.dcp_world_size,
-                    self.dcp_rank,
-                )
-                self._reach("prefill rows", union_rows, core_prefill_table,
-                            key_cache, sharded)
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
@@ -1394,7 +1295,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     union_rows[first:stop],
                     token_groups[first:stop],
                     requests[begin:end],
-                    core_prefill_table,
+                    prefill.block_table,
                     offsets[begin:end],
                     out=converted,
                     block_tables=block_tables,
