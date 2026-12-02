@@ -963,6 +963,12 @@ class SdsaAttentionImpl(AttentionImpl):
         assert isinstance(metadata, dict)
         indexer = metadata[self.indexer_name]
         assert isinstance(indexer, SdsaIndexerMetadata)
+        # Both tables locate this step's pages, but each builder's table was
+        # mapped to kernel blocks with ITS OWN spec. The indexer's block spans
+        # what a core block spans across the ranks, so under division its table
+        # is wider and its entries are indexer pages. Everything that reads the
+        # CORE cache takes the core layer's own table.
+        core_table = attn_metadata.block_table
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
         # The ranks pick the same keys, in whole-context positions, but each
@@ -1145,7 +1151,7 @@ class SdsaAttentionImpl(AttentionImpl):
                         picked[tokens],
                         indexer.token_requests[tokens],
                         group_ids[first:end],
-                        indexer.block_table,
+                        core_table,
                         decode_offsets[: end - first],
                         out=converted,
                         block_tables=block_tables,
@@ -1176,7 +1182,7 @@ class SdsaAttentionImpl(AttentionImpl):
                         block_scales,
                         picked[tokens],
                         indexer.token_requests[tokens],
-                        indexer.block_table,
+                        core_table,
                         out=converted,
                         block_tables=block_tables,
                         seq_lens=counts,
@@ -1199,7 +1205,7 @@ class SdsaAttentionImpl(AttentionImpl):
             token_sparse_kv_indices(
                 picked[start:stop],
                 indexer.token_requests[start:stop],
-                indexer.block_table,
+                core_table,
                 block_tables=block_tables,
                 seq_lens=counts,
                 requests_per_token=split,
@@ -1261,6 +1267,11 @@ class SdsaAttentionImpl(AttentionImpl):
             # path already does. Each row keeps the keys it owns, packed to the
             # front; the sizes follow, because the rest of the row is -1 and the
             # kernel would otherwise walk into it.
+            # The plan's requests index its own rows, which are the batch's
+            # last ones: take the same rows of the core layer's table.
+            core_prefill_table = core_table[
+                core_table.shape[0] - len(prefill.query_lens) :
+            ]
             union_rows, union_sizes = prefill.unions, self.valid_counts_buffer
             if sharded:
                 columns = torch.arange(union_rows.shape[1], device=union_rows.device)
@@ -1282,7 +1293,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 # with no bound of its own, so a key past this rank's table
                 # walks off it. Say what the geometry is, and refuse with the
                 # numbers rather than let the kernel fault on them.
-                pages = prefill.block_table.shape[1]
+                pages = core_prefill_table.shape[1]
                 page = key_cache.shape[2]
                 reach = int(union_rows.max()) if union_rows.numel() else -1
                 logger.info_once(
@@ -1320,7 +1331,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     union_rows[first:stop],
                     token_groups[first:stop],
                     requests[begin:end],
-                    prefill.block_table,
+                    core_prefill_table,
                     offsets[begin:end],
                     out=converted,
                     block_tables=block_tables,
