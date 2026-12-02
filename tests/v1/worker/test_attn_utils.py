@@ -7,6 +7,7 @@ while keeping per-block content compact, so padding bytes at the end of each pag
 never addressed by the logical view.
 """
 
+import dataclasses
 import importlib
 from types import SimpleNamespace
 from typing import Any
@@ -1553,3 +1554,69 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
         drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
     )
     assert built == {"draft": 128}
+
+
+def test_kernel_block_table_sized_by_the_group_not_the_spec():
+    """A spec whose block id covers more tokens than the group's block size.
+
+    An indexer that holds every rank's share of a divided block has a block size
+    of `group block size x world size`, and it shares the group's block table.
+    The kernel block table maps a row of THAT table, so its width must come from
+    the group, not from counting the spec's own blocks: the two differ whenever
+    the padding of the group's width differs, which is what a block size that is
+    not a multiple of the token alignment does.
+    """
+
+    class Builder:
+        requires_block_table_width = True
+        supports_update_block_table = False
+
+        def __init__(self, *_args, **kwargs):
+            self.block_table_width = kwargs.get("block_table_width")
+
+        def get_cudagraph_support(self, *_args):
+            return AttentionCGSupport.ALWAYS
+
+    backend: Any = SimpleNamespace(
+        __name__="Indexer",
+        full_cls_name=lambda: "Indexer",
+        get_supported_kernel_block_sizes=lambda _spec=None: [64],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [64],
+        get_builder_cls=lambda: Builder,
+    )
+
+    world = 2
+    core_block = 3264  # 128 x 25.5: the group's width pads up in twos
+    core = dataclasses.replace(
+        new_kv_cache_spec(block_size=core_block, num_kv_heads=1, head_size=64),
+        dcp_sharded=True,
+    )
+    indexer = dataclasses.replace(
+        new_kv_cache_spec(block_size=core_block * world, num_kv_heads=1, head_size=64),
+        dcp_sharded=False,
+    )
+    group = new_kv_cache_group(["core"], core)
+    group.kv_cache_specs["indexer"] = indexer
+
+    vllm_config: Any = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16384),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        parallel_config=SimpleNamespace(
+            use_ubatching=False, decode_context_parallel_size=world
+        ),
+    )
+
+    attn_group = AttentionGroup(backend, ["indexer"], indexer, 0)
+    attn_group.create_metadata_builders(
+        vllm_config, torch.device("cpu"), kernel_block_size=64, kv_cache_group=group
+    )
+
+    columns = group.block_table_width(vllm_config, 16384)
+    per_block = indexer.block_size // 64
+    assert attn_group.kernel_block_table is not None
+    assert attn_group.kernel_block_table.shape[-1] == columns * per_block
+    # The mapping of a real row of the group's table fits, which is the thing
+    # that failed: it asked for more columns than had been allocated.
+    block_table = torch.arange(columns, dtype=torch.int32).repeat(2, 1)
+    mapped = attn_group.map_to_kernel_block_table(block_table)
+    assert mapped.shape == (2, columns * per_block)
