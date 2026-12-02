@@ -847,12 +847,15 @@ class SdsaAttentionImpl(AttentionImpl):
         table: torch.Tensor,
         key_cache: torch.Tensor,
         sharded: bool,
+        requests: torch.Tensor | None = None,
     ) -> None:
-        """Refuse a key past this rank's table, with the numbers.
+        """Refuse a read the kernel would make outside this rank's cache.
 
-        The conversion kernels read `table[request, key // page]` and bound
-        nothing themselves, so a key past the table walks off it. Raised, not
-        logged: only rank 0 logs, and the ranks that overrun are the others.
+        The conversion kernels read `table[request, key // page] * page + key
+        % page` and bound nothing themselves. Three things can land outside:
+        a key past the table's keys, a request past the table's rows, and a
+        block id past the cache's blocks. Raised, not logged, because only
+        rank 0 logs and the ranks that overrun are the others.
         """
         if not sharded or not rows.numel():
             return
@@ -863,6 +866,24 @@ class SdsaAttentionImpl(AttentionImpl):
                 f"SDSA NVFP4 divided {where}: key {reach} is past this rank's "
                 f"table of {pages} pages x {page} keys ({pages * page}); "
                 f"world {self.dcp_world_size} rank {self.dcp_rank}"
+            )
+        used = table
+        if requests is not None and requests.numel():
+            top = int(requests.max())
+            if top >= table.shape[0]:
+                raise ValueError(
+                    f"SDSA NVFP4 divided {where}: request {top} is past this "
+                    f"rank's table of {table.shape[0]} rows; world "
+                    f"{self.dcp_world_size} rank {self.dcp_rank}"
+                )
+            used = table[: top + 1]
+        blocks = int(used.max()) if used.numel() else -1
+        if blocks >= key_cache.shape[0]:
+            raise ValueError(
+                f"SDSA NVFP4 divided {where}: block {blocks} is past this "
+                f"rank's cache of {key_cache.shape[0]} blocks; the table holds "
+                f"{tuple(table.shape)}; world {self.dcp_world_size} rank "
+                f"{self.dcp_rank}"
             )
 
     def forward(
@@ -1171,7 +1192,12 @@ class SdsaAttentionImpl(AttentionImpl):
                     )
                     num_rows = (tokens.stop - tokens.start) * split
                     self._reach(
-                        "decode groups", picked[tokens], core_table, key_cache, sharded
+                        "decode groups",
+                        picked[tokens],
+                        core_table,
+                        key_cache,
+                        sharded,
+                        indexer.token_requests[tokens],
                     )
                     compact_nvfp4_kv_cache(
                         (key_cache, value_cache),
@@ -1205,8 +1231,14 @@ class SdsaAttentionImpl(AttentionImpl):
                 for start in range(0, decode_tokens, per_launch):
                     tokens = slice(start, min(start + per_launch, decode_tokens))
                     num_rows = (tokens.stop - tokens.start) * split
-                    self._reach("decode rows", picked[tokens], core_table,
-                                key_cache, sharded)
+                    self._reach(
+                        "decode rows",
+                        picked[tokens],
+                        core_table,
+                        key_cache,
+                        sharded,
+                        indexer.token_requests[tokens],
+                    )
                     gather_nvfp4_kv_cache_by_position(
                         (key_cache, value_cache),
                         block_scales,
@@ -1233,7 +1265,12 @@ class SdsaAttentionImpl(AttentionImpl):
             stop = min(start + tokens_per_launch, decode_tokens_left)
             num_rows = (stop - start) * split
             self._reach(
-                "decode slots", picked[start:stop], core_table, key_cache, sharded
+                "decode slots",
+                picked[start:stop],
+                core_table,
+                key_cache,
+                sharded,
+                indexer.token_requests[start:stop],
             )
             token_sparse_kv_indices(
                 picked[start:stop],
