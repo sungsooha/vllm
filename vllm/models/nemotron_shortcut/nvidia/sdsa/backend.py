@@ -1277,6 +1277,34 @@ class SdsaAttentionImpl(AttentionImpl):
                     torch.empty_like(whole),
                 )
                 union_sizes = (union_rows >= 0).sum(-1).to(union_sizes.dtype)
+            if sharded:
+                # Diagnostic: the kernel reads block_table[request, key // P]
+                # with no bound of its own, so a key past this rank's table
+                # walks off it. Say what the geometry is, and refuse with the
+                # numbers rather than let the kernel fault on them.
+                pages = prefill.block_table.shape[1]
+                page = key_cache.shape[2]
+                reach = int(union_rows.max()) if union_rows.numel() else -1
+                logger.info_once(
+                    "SDSA NVFP4 divided prefill: table %d pages x %d keys = %d, "
+                    "highest row key %d, rows %s, largest row count %d, "
+                    "world %d rank %d",
+                    pages,
+                    page,
+                    pages * page,
+                    reach,
+                    tuple(union_rows.shape),
+                    int(union_sizes.max()) if union_sizes.numel() else -1,
+                    self.dcp_world_size,
+                    self.dcp_rank,
+                )
+                if reach >= pages * page:
+                    raise ValueError(
+                        f"SDSA NVFP4 divided prefill: key {reach} is past this "
+                        f"rank's table of {pages} pages x {page} keys "
+                        f"({pages * page}); world {self.dcp_world_size}, rank "
+                        f"{self.dcp_rank}"
+                    )
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
