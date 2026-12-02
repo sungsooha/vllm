@@ -807,6 +807,7 @@ class SdsaPrefillPlan:
         valid_counts: torch.Tensor,
         mask: torch.Tensor,
         topk_workspace: torch.Tensor,
+        core_block_table: torch.Tensor | None = None,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
         is query query_rows[r]) and the keys, both in the config's indexer
@@ -820,6 +821,10 @@ class SdsaPrefillPlan:
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
         `topk_workspace` is gvr_2's zeroed scratch, shared with the decode rows.
+
+        The core's K/V are located by `core_block_table`, in place of the
+        plan's `block_table`, which then locates only the indexer's keys: pages
+        of PAGE rows whose first row is `page * PAGE` of the core's cache rows.
 
         Initial and cached prefill are one pipeline: cached context is just
         more keys before the row's causal end. The step's threshold sample is
@@ -858,6 +863,7 @@ class SdsaPrefillPlan:
             queries = np.r_[0, np.cumsum(self.tile_counts)]
             self.rank_unions = np.diff(unions[self.tile_runs]).tolist()
             self.rank_queries = np.diff(queries[self.tile_runs]).tolist()
+        core_pages = self.block_table if core_block_table is None else core_block_table
         sample_keys, sample_scales, *scratch, dense_scores = self.arena
         if self.fused:
             samples = tiles.gather_sample(
@@ -908,7 +914,7 @@ class SdsaPrefillPlan:
                     positions,
                     self.query_rows[rows],
                     self.union_requests[rows],
-                    self.block_table,
+                    core_pages,
                     self.unions,
                     valid_counts,
                     keep_positions=self.keep_positions,
@@ -921,7 +927,7 @@ class SdsaPrefillPlan:
                 self.query_rows[rows],
                 self.group_batches[groups],
                 self.union_requests[groups],
-                self.block_table,
+                core_pages,
                 union=self.unions,
                 union_sizes=valid_counts,
                 mask=mask,
