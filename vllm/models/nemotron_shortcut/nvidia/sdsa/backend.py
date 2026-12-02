@@ -584,6 +584,29 @@ def _lse_row_cap(num_heads: int) -> int:
     return max(1, usable // (num_heads * _CORE_SOFTMAX_STATS_BYTES))
 
 
+def _own_context_lens(
+    context_lens: tuple[int, ...], rank: int, world: int, interleave: int
+) -> tuple[int, ...]:
+    """The requests' contexts as this rank holds them.
+
+    A conversion that walks a context by position reaches this rank's own keys
+    through this rank's own block table, so the count it may walk is this
+    rank's share, not the whole context.
+
+    >>> _own_context_lens((256, 300), 0, 4, 64)
+    (64, 108)
+    >>> _own_context_lens((256, 300), 1, 4, 64)
+    (64, 64)
+    >>> sum(_own_context_lens((300,), r, 4, 64)[0] for r in range(4))
+    300
+    """
+    return tuple(
+        dcp_local_count(
+            torch.tensor(context_lens, dtype=torch.int64), rank, world, interleave
+        ).tolist()
+    )
+
+
 def _nvfp4_prefill_launches(
     query_lens: tuple[int, ...],
     context_lens: tuple[int, ...],
@@ -1191,9 +1214,23 @@ class SdsaAttentionImpl(AttentionImpl):
             # keys once, its tokens' rows holding key positions.
             assert prefill.keep_positions
             if prefill.nvfp4_launches is None:
+                # A group is dense when its rows select at least as many keys
+                # as its context holds, and the conversion then walks that
+                # context by position through THIS rank's block table. Under
+                # division the rank holds its own share, so the whole context
+                # would walk off the end of the table: give the planner this
+                # rank's own count, which is what its positions can reach.
+                context_lens = prefill.context_lens
+                if sharded:
+                    context_lens = _own_context_lens(
+                        context_lens,
+                        self.dcp_rank,
+                        self.dcp_world_size,
+                        indexer.kv_interleave,
+                    )
                 launches, groups = _nvfp4_prefill_launches(
                     prefill.query_lens,
-                    prefill.context_lens,
+                    context_lens,
                     top_k,
                     fast_rows,
                     min(max_tokens, _CORE_MAX_ROWS),
