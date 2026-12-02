@@ -86,10 +86,14 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         # across all ranks; a divided one shares the core's blocks and sharding.
         factor = indexer_block_factor(self.sdsa_config, vllm_config.parallel_config)
         layer_config = super().get_kv_cache_config(vllm_config)
+        # Those keys are extra BYTES in a block, not extra tokens: the block
+        # size stays the core's, so the group has ONE block size, one block
+        # table and one kernel mapping, and a block id means the same thing to
+        # both caches. Scaling the block size instead gave the group two of
+        # everything, and the conversion kernels read the wrong one.
         spec = dataclasses.replace(
             layer_config.spec,
-            block_size=layer_config.spec.block_size * factor,
-            dcp_sharded=factor == 1,
+            head_size=layer_config.spec.head_size * factor,
         )
         return dataclasses.replace(layer_config, spec=spec)
 

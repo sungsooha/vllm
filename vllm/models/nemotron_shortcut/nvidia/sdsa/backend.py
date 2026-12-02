@@ -263,8 +263,11 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # factor answers it only when the block size is PAGE, and it need not
         # be: a mamba layer can force a larger one.
         whole_under_dcp = self.dcp_world_size > 1 and not self.shard_indexer
+        block_factor = indexer_block_factor(self.sdsa_config, config.parallel_config)
         self.page_factor = (
-            self.kv_cache_spec.block_size // PAGE if whole_under_dcp else 1
+            self.kv_cache_spec.block_size * block_factor // PAGE
+            if whole_under_dcp
+            else 1
         )
         # Decode requests, or their tokens when flattened.
         rows = config.scheduler_config.max_num_seqs * self.reorder_batch_threshold
@@ -1009,12 +1012,9 @@ class SdsaAttentionImpl(AttentionImpl):
         assert isinstance(metadata, dict)
         indexer = metadata[self.indexer_name]
         assert isinstance(indexer, SdsaIndexerMetadata)
-        # Both tables locate this step's pages, but each builder's table was
-        # mapped to kernel blocks with ITS OWN spec. The indexer's block spans
-        # what a core block spans across the ranks, so under division its table
-        # is wider and its entries are indexer pages. Everything that reads the
-        # CORE cache takes the core layer's own table.
-        core_table = attn_metadata.block_table
+        # One block size in the group, so one table: the indexer's metadata
+        # carries the core's, in the row space the conversions index.
+        core_table = indexer.block_table
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
         # The ranks pick the same keys, in whole-context positions, but each
@@ -1339,9 +1339,7 @@ class SdsaAttentionImpl(AttentionImpl):
             # kernel would otherwise walk into it.
             # The plan's requests index its own rows, which are the batch's
             # last ones: take the same rows of the core layer's table.
-            core_prefill_table = core_table[
-                core_table.shape[0] - len(prefill.query_lens) :
-            ]
+            core_prefill_table = prefill.block_table
             union_rows, union_sizes = prefill.unions, self.valid_counts_buffer
             if sharded:
                 columns = torch.arange(union_rows.shape[1], device=union_rows.device)
