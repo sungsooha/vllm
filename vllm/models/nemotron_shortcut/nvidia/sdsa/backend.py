@@ -617,7 +617,6 @@ def _nvfp4_prefill_launches(
     region_rows: int,
     max_rows: int,
     max_groups: int,
-    allow_dense: bool = True,
 ) -> tuple[list[tuple[int, int, int, int, int]], np.ndarray]:
     """Split prefill requests' tokens into compaction groups and launches.
 
@@ -657,7 +656,7 @@ def _nvfp4_prefill_launches(
         run = max(1, min(run, max_rows))
         for first in range(0, tokens, run):
             count = min(run, tokens - first)
-            dense = allow_dense and context <= count * top_k
+            dense = context <= count * top_k
             region = context if dense else count * top_k
             groups.append([request, token + first, count, region, int(dense)])
         token += tokens
@@ -1239,11 +1238,6 @@ class SdsaAttentionImpl(AttentionImpl):
                     fast_rows,
                     min(max_tokens, _CORE_MAX_ROWS),
                     _NVFP4_MAX_GROUPS,
-                    # A dense group walks a context by position; a union group
-                    # reads the rows, which are this rank's own keys. Under
-                    # division only the second is proven, so take it until a
-                    # divided run has served with dense groups allowed.
-                    allow_dense=not sharded,
                 )
                 device = query.device
                 token_groups = np.repeat(
