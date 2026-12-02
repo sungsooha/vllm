@@ -1177,6 +1177,28 @@ class SdsaAttentionImpl(AttentionImpl):
                 for start in range(0, decode_tokens, per_launch):
                     tokens = slice(start, min(start + per_launch, decode_tokens))
                     num_rows = (tokens.stop - tokens.start) * split
+                    if sharded:
+                        rows = picked[tokens]
+                        pages, page = core_table.shape[1], key_cache.shape[2]
+                        reach = int(rows.max()) if rows.numel() else -1
+                        logger.info_once(
+                            "SDSA NVFP4 divided decode: core table %d pages x "
+                            "%d keys = %d, indexer table %s, highest key %d, "
+                            "world %d rank %d",
+                            pages,
+                            page,
+                            pages * page,
+                            tuple(indexer.block_table.shape),
+                            reach,
+                            self.dcp_world_size,
+                            self.dcp_rank,
+                        )
+                        if reach >= pages * page:
+                            raise ValueError(
+                                f"SDSA NVFP4 divided decode: key {reach} is "
+                                f"past this rank's table of {pages} pages x "
+                                f"{page} keys ({pages * page})"
+                            )
                     gather_nvfp4_kv_cache_by_position(
                         (key_cache, value_cache),
                         block_scales,
