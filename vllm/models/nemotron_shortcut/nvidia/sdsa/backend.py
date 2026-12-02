@@ -840,6 +840,31 @@ class SdsaAttentionImpl(AttentionImpl):
             layer._v_scale,
         )
 
+    def _reach(
+        self,
+        where: str,
+        rows: torch.Tensor,
+        table: torch.Tensor,
+        key_cache: torch.Tensor,
+        sharded: bool,
+    ) -> None:
+        """Refuse a key past this rank's table, with the numbers.
+
+        The conversion kernels read `table[request, key // page]` and bound
+        nothing themselves, so a key past the table walks off it. Raised, not
+        logged: only rank 0 logs, and the ranks that overrun are the others.
+        """
+        if not sharded or not rows.numel():
+            return
+        pages, page = table.shape[1], key_cache.shape[2]
+        reach = int(rows.max())
+        if reach >= pages * page:
+            raise ValueError(
+                f"SDSA NVFP4 divided {where}: key {reach} is past this rank's "
+                f"table of {pages} pages x {page} keys ({pages * page}); "
+                f"world {self.dcp_world_size} rank {self.dcp_rank}"
+            )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -1145,6 +1170,9 @@ class SdsaAttentionImpl(AttentionImpl):
                         min(end * rows_per_request, decode_tokens),
                     )
                     num_rows = (tokens.stop - tokens.start) * split
+                    self._reach(
+                        "decode groups", picked[tokens], core_table, key_cache, sharded
+                    )
                     compact_nvfp4_kv_cache(
                         (key_cache, value_cache),
                         block_scales,
@@ -1177,28 +1205,8 @@ class SdsaAttentionImpl(AttentionImpl):
                 for start in range(0, decode_tokens, per_launch):
                     tokens = slice(start, min(start + per_launch, decode_tokens))
                     num_rows = (tokens.stop - tokens.start) * split
-                    if sharded:
-                        rows = picked[tokens]
-                        pages, page = core_table.shape[1], key_cache.shape[2]
-                        reach = int(rows.max()) if rows.numel() else -1
-                        logger.info_once(
-                            "SDSA NVFP4 divided decode: core table %d pages x "
-                            "%d keys = %d, indexer table %s, highest key %d, "
-                            "world %d rank %d",
-                            pages,
-                            page,
-                            pages * page,
-                            tuple(indexer.block_table.shape),
-                            reach,
-                            self.dcp_world_size,
-                            self.dcp_rank,
-                        )
-                        if reach >= pages * page:
-                            raise ValueError(
-                                f"SDSA NVFP4 divided decode: key {reach} is "
-                                f"past this rank's table of {pages} pages x "
-                                f"{page} keys ({pages * page})"
-                            )
+                    self._reach("decode rows", picked[tokens], core_table,
+                                key_cache, sharded)
                     gather_nvfp4_kv_cache_by_position(
                         (key_cache, value_cache),
                         block_scales,
@@ -1224,6 +1232,9 @@ class SdsaAttentionImpl(AttentionImpl):
         for start in range(0, decode_tokens_left, tokens_per_launch):
             stop = min(start + tokens_per_launch, decode_tokens_left)
             num_rows = (stop - start) * split
+            self._reach(
+                "decode slots", picked[start:stop], core_table, key_cache, sharded
+            )
             token_sparse_kv_indices(
                 picked[start:stop],
                 indexer.token_requests[start:stop],
@@ -1331,13 +1342,8 @@ class SdsaAttentionImpl(AttentionImpl):
                     self.dcp_world_size,
                     self.dcp_rank,
                 )
-                if reach >= pages * page:
-                    raise ValueError(
-                        f"SDSA NVFP4 divided prefill: key {reach} is past this "
-                        f"rank's table of {pages} pages x {page} keys "
-                        f"({pages * page}); world {self.dcp_world_size}, rank "
-                        f"{self.dcp_rank}"
-                    )
+                self._reach("prefill rows", union_rows, core_prefill_table,
+                            key_cache, sharded)
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
