@@ -43,7 +43,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _rows,
     _top_k,
     decode_score_shape,
-    indexer_page_factor,
+    indexer_block_factor,
     indexer_pages,
     reserve,
     union_columns,
@@ -84,7 +84,7 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # A whole indexer spans, in one block, what the core's block spans
         # across all ranks; a divided one shares the core's blocks and sharding.
-        factor = indexer_page_factor(self.sdsa_config, vllm_config.parallel_config)
+        factor = indexer_block_factor(self.sdsa_config, vllm_config.parallel_config)
         layer_config = super().get_kv_cache_config(vllm_config)
         spec = dataclasses.replace(
             layer_config.spec,

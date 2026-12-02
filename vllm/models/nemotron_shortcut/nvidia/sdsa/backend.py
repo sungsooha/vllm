@@ -25,7 +25,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _fused,
     _sample_capacity,
     _sample_offsets,
-    indexer_page_factor,
+    indexer_block_factor,
     union_columns,
     union_group,
 )
@@ -250,13 +250,22 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
-        # Indexer pages per core page: W while the indexer is whole on every
-        # rank, 1 once it is divided and the core's own pages locate it.
-        self.page_factor = indexer_page_factor(
-            self.sdsa_config, config.parallel_config
-        )
         # Divided, the ranks score different keys and merge their selections.
-        self.shard_indexer = self.page_factor == 1 and self.dcp_world_size > 1
+        self.shard_indexer = (
+            indexer_block_factor(self.sdsa_config, config.parallel_config) == 1
+            and self.dcp_world_size > 1
+        )
+        # Pages of PAGE keys that one core block holds, and 1 wherever the
+        # indexer shares the core's addressing, which keeps the engine's own
+        # slot mapping in use. A whole indexer under DCP is the one case that
+        # addresses its cache itself, and there its block spans what this rank
+        # must reach for a core block, so its block size answers it. The block
+        # factor answers it only when the block size is PAGE, and it need not
+        # be: a mamba layer can force a larger one.
+        whole_under_dcp = self.dcp_world_size > 1 and not self.shard_indexer
+        self.page_factor = (
+            self.kv_cache_spec.block_size // PAGE if whole_under_dcp else 1
+        )
         # Decode requests, or their tokens when flattened.
         rows = config.scheduler_config.max_num_seqs * self.reorder_batch_threshold
         self.token_requests = torch.zeros(rows, dtype=torch.int32, device=device)

@@ -203,12 +203,17 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
     return sdsa_config
 
 
-def indexer_page_factor(
+def indexer_block_factor(
     sdsa_config: SdsaConfig, parallel_config: ParallelConfig
 ) -> int:
-    """How many indexer pages one core page holds. It is 1 at a single rank and
-    1 again once the indexer is divided, because then it shares the core's
-    addressing."""
+    """How many core blocks' worth of keys one indexer block holds. A whole
+    indexer holds every rank's share of a core block, so W; a divided one holds
+    this rank's share alone, so 1, because then it shares the core's sharding.
+
+    This is not how many PAGES a core block holds: a page is PAGE keys, and a
+    block is as many keys as the engine chose. The two are the same number only
+    when the block size is PAGE, which is why they used to be one function.
+    """
     if sdsa_config.shard_indexer:
         return 1
     return parallel_config.decode_context_parallel_size
