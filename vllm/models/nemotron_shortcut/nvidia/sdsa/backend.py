@@ -1210,6 +1210,10 @@ class SdsaAttentionImpl(AttentionImpl):
             if self.decode_core == "fa4":
                 slots = slots[:, 0]
             per_token(self.decode_core, slice(start, stop), slots, counts[:num_rows])
+        # This rank's own key count per prefill row, when the divided NVFP4
+        # path works it out. The empty-row mask below needs this rank's count,
+        # not the group's, and only this branch knows it.
+        own_counts: torch.Tensor | None = None
         if prefill is not None and self.nvfp4_kv:
             from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
@@ -1274,6 +1278,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     torch.empty_like(whole),
                 )
                 union_sizes = (union_rows >= 0).sum(-1).to(union_sizes.dtype)
+                own_counts = union_sizes
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
@@ -1367,7 +1372,13 @@ class SdsaAttentionImpl(AttentionImpl):
             # them here. FlashAttention 4 already writes -inf for a row it
             # attends nothing for; the token core leaves what was there.
             if prefill is not None and prefill.core == "token":
-                none_here = self.valid_counts_buffer[: num_tokens - decode_tokens] == 0
+                # This rank's counts when the divided path worked them out;
+                # the buffer counts the whole group, and a row with group keys
+                # and none here would then keep a finite weight in the merge.
+                counts_here = (
+                    self.valid_counts_buffer if own_counts is None else own_counts
+                )
+                none_here = counts_here[: num_tokens - decode_tokens] == 0
                 core_lse[decode_tokens:num_tokens].masked_fill_(
                     none_here[:, None], -torch.inf
                 )
