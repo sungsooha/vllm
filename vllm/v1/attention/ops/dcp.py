@@ -9,6 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -49,6 +51,9 @@ if TYPE_CHECKING:
 
 
 # LSE/output combine
+
+
+_RANK_SPREAD_PROBE = os.environ.get("DCP_RANK_SPREAD_PROBE") == "1"
 
 
 def _validate_dcp_empty_shard_args(
@@ -463,6 +468,34 @@ def _cp_lse_common(
     lses = cp_group.all_gather(cp_attn_lse, dim=0).reshape(
         (cp_group.world_size,) + cp_attn_lse.shape
     )
+    # PROBE, task 1083: what the weights across ranks actually look like.
+    # Set DCP_RANK_SPREAD_PROBE=1 only with --enforce-eager: these reads
+    # synchronise and a graph capture forbids that. The weight of a rank is
+    # 2 ** (its row minus the row's best), so the spread across ranks for one
+    # token and head is the whole of the merge. A spread of 20 means the best
+    # rank outweighs the next by about a million and the merge keeps one rank.
+    if _RANK_SPREAD_PROBE:
+        rows = lses.float()
+        best = rows.amax(dim=0)
+        alive = torch.isfinite(rows).sum(dim=0)
+        gaps = (best - rows).masked_fill(~torch.isfinite(rows), float("nan"))
+        second = rows.masked_fill(rows == best.unsqueeze(0), float("-inf")).amax(dim=0)
+        margin = (best - second)
+        margin = margin[torch.isfinite(margin)]
+        share = torch.exp2(-gaps.nan_to_num(nan=float("inf")))
+        share = share / share.sum(dim=0, keepdim=True).clamp(min=1e-30)
+        top = share.amax(dim=0)
+        logger.info(
+            "DCP_RANK_SPREAD rows %d ranks %d alive_mean %.2f margin_median %.3f "
+            "margin_p90 %.3f top_share_mean %.4f top_share_median %.4f "
+            "rows_where_one_rank_takes_99pct %.4f",
+            rows.shape[1] * rows.shape[2], rows.shape[0],
+            alive.float().mean().item(),
+            margin.median().item() if margin.numel() else float("nan"),
+            margin.quantile(0.9).item() if margin.numel() else float("nan"),
+            top.mean().item(), top.median().item(),
+            (top > 0.99).float().mean().item(),
+        )
     out, lse = correct_attn_out(
         cp_attn_out,
         lses,
