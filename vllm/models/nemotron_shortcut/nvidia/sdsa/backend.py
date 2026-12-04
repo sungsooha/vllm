@@ -67,7 +67,10 @@ _LOG2E = math.log2(math.e)
 
 # Does this core already return its LSE in base 2? The combine takes one flag.
 _CORE_LSE_IS_BASE2 = {
-    "token": True,  # trtllm-gen: lse = log2e * m + log2(d)
+    # PROBE, task 1083: the token core's base is a comment nobody measured, and
+    # the rows it describes are asked for only under division, so no run has
+    # ever checked them. Treat them as base e and see what the score does.
+    "token": False,  # trtllm-gen: lse = log2e * m + log2(d)
     "fa4": False,  # FA4 multiplies its base-2 value by ln 2 on the way out
     "union": False,  # FA4 over a group's union of keys
 }
