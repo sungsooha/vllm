@@ -67,6 +67,7 @@ logger = init_logger(__name__)
 _LOG2E = math.log2(math.e)
 _LSE_PROBE = os.environ.get("SDSA_LSE_PROBE") == "1"
 _OUT_PROBE = os.environ.get("SDSA_OUT_PROBE") == "1"
+_RANK_PROBE = os.environ.get("SDSA_RANK_PROBE") == "1"
 
 # Does this core already return its LSE in base 2? The combine takes one flag.
 _CORE_LSE_IS_BASE2 = {
@@ -1413,6 +1414,37 @@ class SdsaAttentionImpl(AttentionImpl):
                     finite.mean().item() if finite.numel() else float("nan"),
                     finite.std().item() if finite.numel() > 1 else float("nan"),
                     (finite.max() - finite.min()).item() if finite.numel() else float("nan"),
+                )
+            # PROBE, task 1083: what each rank brings to the merge, before
+            # the merge. The merged output alone cannot say whether a rank
+            # computed the wrong attention or only described it with the wrong
+            # weight, because the merge mixes the two. These two lines can:
+            # a row's weight is exp2 of its LSE, so a rank whose LSE is far
+            # from its key count's worth of keys takes a share it did not earn.
+            # Prefill rows only, and the last row, which has the whole context.
+            # Set SDSA_RANK_PROBE=1 only with --enforce-eager: these reads
+            # synchronise.
+            if _RANK_PROBE and num_tokens - decode_tokens >= 16:
+                keys_here = (
+                    self.valid_counts_buffer if own_counts is None else own_counts
+                )[: num_tokens - decode_tokens].float()
+                parts = dest[decode_tokens:num_tokens].float()
+                lses = core_lse[decode_tokens:num_tokens].float()
+                last_lse = lses[-1]
+                finite = last_lse[torch.isfinite(last_lse)]
+                logger.info(
+                    "SDSA_RANK_PROBE layer %s rank %d tokens %d keys_sum %.0f "
+                    "keys_min %.0f keys_max %.0f keys_last %.0f out_norm %.6f "
+                    "last_norm %.6f lse_last_finite %d lse_last_min %.4f "
+                    "lse_last_mean %.4f lse_last_max %.4f",
+                    self.indexer_name, self.dcp_rank, parts.shape[0],
+                    keys_here.sum().item(), keys_here.min().item(),
+                    keys_here.max().item(), keys_here[-1].item(),
+                    parts.norm().item(), parts[-1].norm().item(),
+                    finite.numel(),
+                    finite.min().item() if finite.numel() else float("nan"),
+                    finite.mean().item() if finite.numel() else float("nan"),
+                    finite.max().item() if finite.numel() else float("nan"),
                 )
             # Every core's rows are base 2 by here, so the combine is told so.
             output[:num_tokens].copy_(
