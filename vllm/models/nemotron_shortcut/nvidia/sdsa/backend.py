@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
@@ -64,6 +65,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 logger = init_logger(__name__)
 
 _LOG2E = math.log2(math.e)
+_LSE_PROBE = os.environ.get("SDSA_LSE_PROBE") == "1"
 
 # Does this core already return its LSE in base 2? The combine takes one flag.
 _CORE_LSE_IS_BASE2 = {
@@ -1393,6 +1395,24 @@ class SdsaAttentionImpl(AttentionImpl):
                 core_lse[:decode_tokens].mul_(_LOG2E)
             if prefill is not None and not _CORE_LSE_IS_BASE2[prefill.core]:
                 core_lse[decode_tokens:num_tokens].mul_(_LOG2E)
+            # PROBE, task 1083: say what the rows the merge weighs look like.
+            # Set SDSA_LSE_PROBE=1 only with --enforce-eager: these reads
+            # synchronise and a graph capture forbids that. If the spread is
+            # near zero the merge cannot be weighing anything, whatever base
+            # the rows are in.
+            if _LSE_PROBE:
+                rows = core_lse[:num_tokens].float()
+                finite = rows[torch.isfinite(rows)]
+                logger.info(
+                    "SDSA_LSE_PROBE rank %d rows %d finite %d min %.4f max %.4f "
+                    "mean %.4f std %.4f spread %.4f",
+                    self.dcp_rank, rows.numel(), finite.numel(),
+                    finite.min().item() if finite.numel() else float("nan"),
+                    finite.max().item() if finite.numel() else float("nan"),
+                    finite.mean().item() if finite.numel() else float("nan"),
+                    finite.std().item() if finite.numel() > 1 else float("nan"),
+                    (finite.max() - finite.min()).item() if finite.numel() else float("nan"),
+                )
             # Every core's rows are base 2 by here, so the combine is told so.
             output[:num_tokens].copy_(
                 self.combine(
