@@ -1215,10 +1215,6 @@ class SdsaAttentionImpl(AttentionImpl):
             if self.decode_core == "fa4":
                 slots = slots[:, 0]
             per_token(self.decode_core, slice(start, stop), slots, counts[:num_rows])
-        # This rank's own key count per prefill row, when the divided NVFP4
-        # path works it out. The empty-row mask below needs this rank's count,
-        # not the group's, and only this branch knows it.
-        own_counts: torch.Tensor | None = None
         if prefill is not None and self.nvfp4_kv:
             from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
@@ -1266,29 +1262,13 @@ class SdsaAttentionImpl(AttentionImpl):
                     async_tensor_h2d(columns[2].astype(np.int32), device),
                 ]
             launches, token_groups, requests, offsets, dense = prefill.nvfp4_launches
-            # The rows hold whole-context key positions, and this rank's cache
-            # holds the keys dealt to it. The conversion indexes this rank's own
-            # block table, so give it this rank's own positions, as the decode
-            # path already does. Each row keeps the keys it owns, packed to the
-            # front; the sizes follow, because the rest of the row is -1 and the
-            # kernel would otherwise walk into it.
+            # The rows already hold this rank's own keys, as its own positions:
+            # the selection is divided once, where it is made (`prefill.run`
+            # calls `dcp_own_selection` on every divided step). The conversion
+            # indexes this rank's own block table, so these positions are what
+            # it wants. Dividing them a second time here kept a quarter of a
+            # quarter and dropped three of every four selected keys.
             union_rows, union_sizes = prefill.unions, self.valid_counts_buffer
-            if sharded:
-                columns = torch.arange(union_rows.shape[1], device=union_rows.device)
-                whole = torch.where(
-                    columns < union_sizes[: len(union_rows), None],
-                    union_rows,
-                    union_rows.new_full((), -1),
-                )
-                union_rows = dcp_own_selection(
-                    whole,
-                    self.dcp_world_size,
-                    self.dcp_rank,
-                    indexer.kv_interleave,
-                    torch.empty_like(whole),
-                )
-                union_sizes = (union_rows >= 0).sum(-1).to(union_sizes.dtype)
-                own_counts = union_sizes
             logger.info_once(
                 "SDSA NVFP4 prefill: once-per-request conversion (dense when a "
                 "chunk's rows x %d >= its context, else union), FMHA launches of "
@@ -1382,12 +1362,10 @@ class SdsaAttentionImpl(AttentionImpl):
             # them here. FlashAttention 4 already writes -inf for a row it
             # attends nothing for; the token core leaves what was there.
             if prefill is not None and prefill.core == "token":
-                # This rank's counts when the divided path worked them out;
-                # the buffer counts the whole group, and a row with group keys
-                # and none here would then keep a finite weight in the merge.
-                counts_here = (
-                    self.valid_counts_buffer if own_counts is None else own_counts
-                )
+                # The buffer already counts this rank's own keys, so a row
+                # that holds none here is a row with a zero count, and it must
+                # not keep a finite weight in the merge.
+                counts_here = self.valid_counts_buffer
                 none_here = counts_here[: num_tokens - decode_tokens] == 0
                 core_lse[decode_tokens:num_tokens].masked_fill_(
                     none_here[:, None], -torch.inf
@@ -1425,9 +1403,9 @@ class SdsaAttentionImpl(AttentionImpl):
             # Set SDSA_RANK_PROBE=1 only with --enforce-eager: these reads
             # synchronise.
             if _RANK_PROBE and num_tokens - decode_tokens >= 16:
-                keys_here = (
-                    self.valid_counts_buffer if own_counts is None else own_counts
-                )[: num_tokens - decode_tokens].float()
+                keys_here = self.valid_counts_buffer[
+                    : num_tokens - decode_tokens
+                ].float()
                 parts = dest[decode_tokens:num_tokens].float()
                 lses = core_lse[decode_tokens:num_tokens].float()
                 last_lse = lses[-1]
