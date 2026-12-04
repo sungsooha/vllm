@@ -66,6 +66,7 @@ logger = init_logger(__name__)
 
 _LOG2E = math.log2(math.e)
 _LSE_PROBE = os.environ.get("SDSA_LSE_PROBE") == "1"
+_OUT_PROBE = os.environ.get("SDSA_OUT_PROBE") == "1"
 
 # Does this core already return its LSE in base 2? The combine takes one flag.
 _CORE_LSE_IS_BASE2 = {
@@ -1421,5 +1422,21 @@ class SdsaAttentionImpl(AttentionImpl):
                     get_dcp_group(),
                     is_lse_base_on_e=False,
                 )
+            )
+        # PROBE, task 1083: a signature of this layer's attention output, so a
+        # divided run and an undivided one can be compared layer by layer and
+        # the first layer where they part can be named. Prefill rows only: a
+        # decode step would flood the log and bury them. Set SDSA_OUT_PROBE=1
+        # only with --enforce-eager, because these reads synchronise.
+        if _OUT_PROBE and num_tokens - decode_tokens >= 64:
+            rows = output[decode_tokens:num_tokens].float()
+            last = rows[-1]
+            logger.info(
+                "SDSA_OUT_PROBE layer %s tokens %d norm %.6f absmean %.6f "
+                "last_norm %.6f last_absmean %.6f last_max %.6f",
+                self.indexer_name, rows.shape[0],
+                rows.norm().item(), rows.abs().mean().item(),
+                last.norm().item(), last.abs().mean().item(),
+                last.abs().max().item(),
             )
         return output[:num_tokens]
