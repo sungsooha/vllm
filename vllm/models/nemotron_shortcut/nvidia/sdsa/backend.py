@@ -1426,9 +1426,11 @@ class SdsaAttentionImpl(AttentionImpl):
         # PROBE, task 1083: a signature of this layer's attention output, so a
         # divided run and an undivided one can be compared layer by layer and
         # the first layer where they part can be named. Prefill rows only: a
-        # decode step would flood the log and bury them. Set SDSA_OUT_PROBE=1
+        # decode step would flood the log and bury them: a decode call has no
+        # prefill rows at all, so any floor above zero leaves only prefill.
+        # Set SDSA_OUT_PROBE=1
         # only with --enforce-eager, because these reads synchronise.
-        if _OUT_PROBE and num_tokens - decode_tokens >= 64:
+        if _OUT_PROBE and num_tokens - decode_tokens >= 16:
             rows = output[decode_tokens:num_tokens].float()
             last = rows[-1]
             logger.info(
