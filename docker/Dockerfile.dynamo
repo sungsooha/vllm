@@ -1,6 +1,6 @@
 # Engine image + in-process Dynamo worker (no sidecar).
 FROM nvcr.io/nvstaging/nim/sungsooh@sha256:bc3335788688b81a0ca176968beb43c755fc18eb279de1ceff01703e965dd15b
 RUN pip install "mistral_common[image]==2.0.0rc1" \
- && pip install ai-dynamo-runtime==1.8.0 msgspec zstandard redis kubernetes uvloop prometheus-client \
+ && pip install ai-dynamo-runtime==1.8.0 msgspec zstandard redis kubernetes uvloop prometheus-client nixl-cu13 \
  && pip install --no-deps ai-dynamo==1.8.0 \
  && python3 -c "import vllm, dynamo.vllm; print('DYNAMO_VLLM_OK', vllm.__version__)"
