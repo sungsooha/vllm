@@ -1,5 +1,5 @@
 FROM nvcr.io/nvstaging/nim/sungsooh@sha256:d70e7cd1ed085fb3c278d9ae294cc59fc1abf5bea973ff824fae3f6ec2d2fe2b
 RUN pip install "mistral_common[image]==2.0.0rc1" \
- && pip install ai-dynamo-runtime==1.8.0 msgspec zstandard redis kubernetes uvloop prometheus-client nixl-cu13 \
+ && pip install ai-dynamo-runtime==1.8.0 msgspec zstandard redis kubernetes uvloop prometheus-client "nixl[cu13]" \
  && pip install --no-deps ai-dynamo==1.8.0 \
  && python3 -c "import vllm, dynamo.vllm; from nixl._api import nixl_agent; print('DYNAMO_VLLM_OK', vllm.__version__)"
