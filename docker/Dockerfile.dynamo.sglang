@@ -1,0 +1,5 @@
+# SGLang day-0 image plus Dynamo 1.8.0 runtime (dynamo.sglang) and NIXL
+FROM lmsysorg/sglang@sha256:2a8851e6d4ebc37acedaa249d0925a0aec593659f161e90671016309179ae690
+RUN pip install --no-cache-dir ai-dynamo-runtime==1.8.0 msgspec zstandard redis kubernetes uvloop prometheus-client "nixl[cu13]" \
+ && pip install --no-cache-dir --no-deps ai-dynamo==1.8.0 \
+ && python3 -c "import sglang, dynamo.sglang; from nixl._api import nixl_agent; print('ok')"
