@@ -1,4 +1,4 @@
-FROM nvcr.io/nvstaging/nim/sungsooh@sha256:d70e7cd1ed085fb3c278d9ae294cc59fc1abf5bea973ff824fae3f6ec2d2fe2b
+FROM nvcr.io/nvstaging/nim/sungsooh@sha256:79079fee7b5bc5b2213992c4f4f23d99dd3557e677e60854394a295829dc7cda
 RUN pip install "mistral_common[image]==2.0.0rc1" \
  && pip install ai-dynamo-runtime==1.8.0 msgspec zstandard redis kubernetes uvloop prometheus-client "nixl[cu13]" \
  && pip install --no-deps ai-dynamo==1.8.0 \
