@@ -20,12 +20,11 @@ import pytest
 import torch
 from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
-from transformers import DeepseekV3Config, Gemma2Config
+from transformers import DeepseekV3Config, Gemma2Config, LlamaConfig
 
 import vllm.config.vllm as vllm_config_module
 from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm import LLM
 from vllm.compilation.backends import VllmBackend
 from vllm.config import (
     AttentionConfig,
@@ -1184,20 +1183,32 @@ def test_nixl_accepts_dcp_smaller_than_tp(nixl_kv_transfer_config):
     assert config.parallel_config.decode_context_parallel_size == 2
 
 
-@pytest.mark.parametrize("connector", ["NixlConnector", "NixlPullConnector"])
-def test_nixl_dcp_check_rejects_non_mla_model_with_dcp(connector):
-    """Reject unsupported NIXL DCP settings before loading model weights."""
-    with pytest.raises(ValidationError, match="only supported for MLA models"):
-        LLM(
-            model="bigcode/tiny_starcoder_py",
-            max_model_len=2048,
-            tensor_parallel_size=2,
-            decode_context_parallel_size=2,
-            distributed_executor_backend="mp",
-            kv_transfer_config=KVTransferConfig(
-                kv_connector=connector,
-                kv_role="kv_both",
+@pytest.mark.parametrize(
+    "num_kv_heads,expectation",
+    [(1, nullcontext()), (2, pytest.raises(ValidationError, match="one KV head"))],
+)
+def test_nixl_dcp_without_mla_requires_one_kv_head(
+    nixl_kv_transfer_config, num_kv_heads, expectation
+):
+    model_config = create_test_model_config(
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=num_kv_heads,
+        )
+    )
+    with expectation:
+        VllmConfig(
+            model_config=model_config,
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=4,
+                decode_context_parallel_size=2,
+                distributed_executor_backend="mp",
             ),
+            kv_transfer_config=nixl_kv_transfer_config,
         )
 
 

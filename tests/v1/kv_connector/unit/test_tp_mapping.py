@@ -193,6 +193,7 @@ def _map(
 
 _GQA = {"model.layers.0.self_attn": 8}
 _MLA = {"model.layers.0.self_attn": None}
+_MQA = {"model.layers.0.self_attn": 1}
 
 # ======================================================================
 # TP mapping structure tests
@@ -244,15 +245,17 @@ def test_gqa_draft_under_mla_target_reads_its_heads(
         (3, 4, 2, 4, 2, (1,)),
     ],
 )
-def test_mla_dcp_source_ranks(
+@pytest.mark.parametrize("layers", [_MLA, _MQA], ids=["mla", "one_kv_head"])
+def test_dcp_source_ranks(
     tp_rank,
     tp_size,
     remote_tp_size,
     dcp_size,
     remote_dcp_size,
     expected_ranks,
+    layers,
 ):
-    worker = _worker(tp_rank, tp_size, _MLA, dcp_size=dcp_size)
+    worker = _worker(tp_rank, tp_size, layers, dcp_size=dcp_size)
     assert _map(worker, remote_tp_size, remote_dcp_size) == expected_ranks
 
 

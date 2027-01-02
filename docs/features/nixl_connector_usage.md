@@ -156,7 +156,7 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 ### Decode context parallelism
 
-NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
+NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model or a model with one KV head. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
 ### KV cache checksums
 

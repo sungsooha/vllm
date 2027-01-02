@@ -1965,9 +1965,11 @@ class VllmConfig:
             assert (
                 self.model_config.use_mla
                 or self.parallel_config.decode_context_parallel_size == 1
+                # As with MLA, all TP ranks hold the same KV.
+                or self.model_config.get_total_num_kv_heads() == 1
             ), (
                 "PD with decode_context_parallel_size > 1 is only "
-                "supported for MLA models."
+                "supported for MLA models and models with one KV head."
             )
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
